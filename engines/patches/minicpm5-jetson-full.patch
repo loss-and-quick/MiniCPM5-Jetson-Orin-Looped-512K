@@ -11250,7 +11250,7 @@ index 448475e..593c801 100644
  if (BUILD_SHARED_LIBS)
      set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 2bddbc4..18aea79 100644
+index 2bddbc4..cd52045 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,4 +1,6 @@
@@ -11385,7 +11385,21 @@ index 2bddbc4..18aea79 100644
  
          if (!mctx->apply()) {
              LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
-@@ -1454,8 +1497,128 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -872,7 +915,12 @@ float * llama_context::get_logits_ith(int32_t i) {
+         }
+ 
+         const int64_t j = output_resolve_row(i);
+-        return logits.data + j*model.vocab.n_tokens();
++        float * row = logits.data + j*model.vocab.n_tokens();
++        if (model.arch == LLM_ARCH_MINICPM5_MOE && j == n_outputs - 1) {
++            const auto & mc5 = static_cast<const llama_model_minicpm5_moe &>(model);
++            mc5.loop_rt.apply_think_budget(row, (int32_t) model.vocab.n_tokens());
++        }
++        return row;
+     } catch (const std::exception & err) {
+         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
+ #ifndef NDEBUG
+@@ -1454,8 +1502,141 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          ret = GGML_STATUS_FAILED;
          return nullptr;
      }
@@ -11406,7 +11420,20 @@ index 2bddbc4..18aea79 100644
 +        mc5.ensure_loop_init();
 +        const auto & lrt = mc5.loop_rt;
 +        active_lrt = &lrt;
++        lrt.maybe_reload();
 +        lrt.observe_tokens(ubatch.token, ubatch.n_tokens);
++
++        if (gtype == LLM_GRAPH_TYPE_DEFAULT && ubatch.n_tokens > 1 && lrt.skip_long_prefill_n > 0) {
++            int32_t max_pos = 0;
++            if (ubatch.pos) {
++                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                    if (ubatch.pos[i] > max_pos) max_pos = ubatch.pos[i];
++                }
++            }
++            if (lrt.should_skip_long_prefill((int32_t) ubatch.n_tokens, max_pos)) {
++                desired_loop_stage = 4;
++            }
++        }
 +
 +        if (gtype == LLM_GRAPH_TYPE_DEFAULT && ubatch.n_tokens == 1 && lrt.hard_ee_enabled()) {
 +            const bool known_skip = (lrt.hard_ee_cos < 0.0f) || (lrt.hard_ee_think_only && !lrt.in_think);
@@ -11514,7 +11541,7 @@ index 2bddbc4..18aea79 100644
      auto * gf  = res->get_gf();
  
      // the new graph parameters
-@@ -1482,6 +1645,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1482,6 +1663,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //const auto t_start_us = ggml_time_us();
  
          gf = model.build_graph(gparams);
@@ -11524,7 +11551,7 @@ index 2bddbc4..18aea79 100644
  
          //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
  
-@@ -1508,6 +1674,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1508,6 +1692,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
  
@@ -11532,7 +11559,7 @@ index 2bddbc4..18aea79 100644
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
-@@ -1515,6 +1682,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1515,6 +1700,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -11542,7 +11569,7 @@ index 2bddbc4..18aea79 100644
      ret = GGML_STATUS_SUCCESS;
  
      return res;
-@@ -1605,7 +1775,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
+@@ -1605,7 +1793,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
  
      // extract logits
      if (logits.data && t_logits) {
@@ -11551,7 +11578,7 @@ index 2bddbc4..18aea79 100644
          GGML_ASSERT(backend_res != nullptr);
          GGML_ASSERT(logits.data != nullptr);
  
-@@ -1614,7 +1784,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
+@@ -1614,7 +1802,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
  
      // extract embeddings
      if (embd.data && t_embd) {
@@ -11560,7 +11587,7 @@ index 2bddbc4..18aea79 100644
          GGML_ASSERT(backend_embd != nullptr);
  
          switch (cparams.pooling_type) {
-@@ -1669,7 +1839,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
+@@ -1669,7 +1857,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
  
      // extract pre-norm embeddings (hidden state before the final output norm)
      if (embd_pre_norm.data && t_h_pre_norm && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
@@ -11569,7 +11596,7 @@ index 2bddbc4..18aea79 100644
          GGML_ASSERT(backend_h != nullptr);
  
          const uint32_t n_embd = hparams.n_embd;
-@@ -2050,7 +2220,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
+@@ -2050,7 +2238,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
  
          // extract logits
          if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
@@ -11578,7 +11605,7 @@ index 2bddbc4..18aea79 100644
              GGML_ASSERT(backend_res != nullptr);
              GGML_ASSERT(logits.data != nullptr);
  
-@@ -2065,7 +2235,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
+@@ -2065,7 +2253,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
  
          // extract embeddings
          if (embd.data && t_embd && n_outputs > 0) {
@@ -11587,7 +11614,7 @@ index 2bddbc4..18aea79 100644
              GGML_ASSERT(backend_embd != nullptr);
  
              switch (cparams.pooling_type) {
-@@ -2133,7 +2303,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
+@@ -2133,7 +2321,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
              const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
  
              if (embd_pre_norm.data && t_h_pre_norm && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
@@ -11596,7 +11623,7 @@ index 2bddbc4..18aea79 100644
                  GGML_ASSERT(backend_h != nullptr);
  
                  const uint32_t n_embd = hparams.n_embd;
-@@ -2150,11 +2320,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
+@@ -2150,11 +2338,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
              const auto stride = n_vocab;
  
              // async copy the sampling data from the backend to the host
@@ -11612,7 +11639,7 @@ index 2bddbc4..18aea79 100644
          }
  
          n_outputs_prev += n_outputs;
-@@ -2403,7 +2573,7 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
+@@ -2403,7 +2591,7 @@ void llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
          const size_t dst_offset = token_offset * row_floats;
          GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
  
@@ -11621,7 +11648,7 @@ index 2bddbc4..18aea79 100644
          GGML_ASSERT(backend != nullptr);
          ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
      }
-@@ -2485,6 +2655,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
+@@ -2485,6 +2673,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
          return std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
      }
      uint32_t res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
@@ -11632,7 +11659,7 @@ index 2bddbc4..18aea79 100644
      for (const auto & lora : model.loras) {
          res += lora->get_n_nodes();
      }
-@@ -2560,14 +2734,15 @@ llm_graph_params llama_context::graph_params(
+@@ -2560,14 +2752,15 @@ llm_graph_params llama_context::graph_params(
                          llm_graph_result * res,
                        const llama_ubatch & ubatch,
              const llama_memory_context_i * mctx,
@@ -11650,7 +11677,7 @@ index 2bddbc4..18aea79 100644
          /*.backend_cpu =*/ backend_cpu,
          /*.cvec        =*/ cvec.get(),
          /*.loras       =*/ loras.get(),
-@@ -2592,7 +2767,8 @@ llm_graph_params llama_context::graph_params(
+@@ -2592,7 +2785,8 @@ llm_graph_params llama_context::graph_params(
  
  ggml_status llama_context::graph_compute(
              ggml_cgraph * gf,
@@ -11660,7 +11687,7 @@ index 2bddbc4..18aea79 100644
      int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
      ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
  
-@@ -2609,7 +2785,7 @@ ggml_status llama_context::graph_compute(
+@@ -2609,7 +2803,7 @@ ggml_status llama_context::graph_compute(
          set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
      }
  
@@ -11669,7 +11696,7 @@ index 2bddbc4..18aea79 100644
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
      }
-@@ -3746,6 +3922,46 @@ llama_context * llama_init_from_model(
+@@ -3746,6 +3940,46 @@ llama_context * llama_init_from_model(
      return nullptr;
  }
  
@@ -14635,10 +14662,10 @@ index 0000000..ca6d7b4
 +LLAMA_API void llama_kvq_pack_table(const llama_kvq_table & t, int8_t * inv, float * aux);
 diff --git a/src/llama-kvq-pool.cpp b/src/llama-kvq-pool.cpp
 new file mode 100644
-index 0000000..ac1a964
+index 0000000..ee4c3a1
 --- /dev/null
 +++ b/src/llama-kvq-pool.cpp
-@@ -0,0 +1,880 @@
+@@ -0,0 +1,884 @@
 +// Adapted from JetBrains-Hardware/llama.cpp (MIT License)
 +// Original authors: Stanislav Erokhin & Vladimir Sotnikov @ JetBrains
 +// Extended with Jetson Orin NVMe O_DIRECT + io_uring Tier-2 backing store.
@@ -15380,6 +15407,7 @@ index 0000000..ac1a964
 +}
 +
 +void llama_kvq_pool::nvme_ensure_gbuf(size_t need) const {
++#ifdef __linux__
 +    if (need <= nvme_gbuf_cap_) {
 +        return;
 +    }
@@ -15391,6 +15419,9 @@ index 0000000..ac1a964
 +    free(nvme_gbuf_);
 +    nvme_gbuf_ = (uint8_t *) p;
 +    nvme_gbuf_cap_ = next_cap;
++#else
++    (void) need;
++#endif
 +}
 +
 +void llama_kvq_pool::nvme_gather(const nvme_gather_req * reqs, int64_t n, size_t row_bytes, uint8_t * dst) const {
@@ -15747,10 +15778,10 @@ index 0000000..fdf6082
 +};
 diff --git a/src/llama-kvq-store.cpp b/src/llama-kvq-store.cpp
 new file mode 100644
-index 0000000..8786284
+index 0000000..5452161
 --- /dev/null
 +++ b/src/llama-kvq-store.cpp
-@@ -0,0 +1,2936 @@
+@@ -0,0 +1,2949 @@
 +// Adapted from JetBrains-Hardware/llama.cpp (MIT License)
 +// Original authors: Stanislav Erokhin & Vladimir Sotnikov @ JetBrains
 +// Extended for Jetson Orin Nano Super (NVMe O_DIRECT + io_uring Tier-2 & Looped MiniCPM5).
@@ -15769,8 +15800,21 @@ index 0000000..8786284
 +#include <mutex>
 +#include <stdexcept>
 +#include <thread>
++#ifdef _MSC_VER
++#include <intrin.h>
++#endif
 +
 +namespace {
++
++static inline int kvq_ctz64(uint64_t x) {
++#ifdef _MSC_VER
++    unsigned long idx = 0;
++    _BitScanForward64(&idx, x);
++    return (int) idx;
++#else
++    return __builtin_ctzll(x);
++#endif
++}
 +
 +struct kvq_fetch {
 +    int32_t g;
@@ -17884,7 +17928,7 @@ index 0000000..8786284
 +            }
 +            cnt.pf_req += kvq_popcount(rq[w]);
 +            for (uint64_t m = rq[w] & ~rb[w]; m != 0; m &= m - 1) {
-+                l.miss.push_back((int32_t) (64*w + __builtin_ctzll(m)));
++                l.miss.push_back((int32_t) (64*w + kvq_ctz64(m)));
 +            }
 +        }
 +        place(l, q, g, now);
@@ -21290,6 +21334,18 @@ index 4ad1612..57372d7 100644
  };
  
  enum llama_memory_status {
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index 5b3e473..6cc3225 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -2,6 +2,7 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <string>
+ #include <vector>
+ #include <cstdio>
+ 
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 111718e..58366ec 100644
 --- a/src/llama-model.cpp
@@ -21382,7 +21438,7 @@ index 111718e..58366ec 100644
 +    return true;
 +}
 diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
-index 61b79ae..93a4f29 100644
+index 61b79ae..5d91829 100644
 --- a/src/llama-moe-slot.cpp
 +++ b/src/llama-moe-slot.cpp
 @@ -1,4 +1,7 @@
@@ -21393,7 +21449,19 @@ index 61b79ae..93a4f29 100644
  
  #include "ggml-backend.h"
  #include "ggml-cpp.h"
-@@ -519,6 +522,10 @@ struct llama_moe_slot_runtime::impl {
+@@ -29,6 +32,11 @@
+ #ifdef _WIN32
+ #include <fcntl.h>
+ #include <io.h>
++struct iovec {
++    void * iov_base;
++    size_t iov_len;
++};
++using ssize_t = intptr_t;
+ #else
+ #include <fcntl.h>
+ #include <sys/uio.h>
+@@ -519,6 +527,10 @@ struct llama_moe_slot_runtime::impl {
          std::vector<int32_t> slot_to_expert;
          std::vector<int32_t> expert_to_slot;
          std::vector<uint64_t> slot_age;
@@ -21404,7 +21472,7 @@ index 61b79ae..93a4f29 100644
          uint64_t age = 0;
          std::mutex mutex;
      };
-@@ -789,6 +796,9 @@ struct llama_moe_slot_runtime::impl {
+@@ -789,6 +801,9 @@ struct llama_moe_slot_runtime::impl {
          }
          sweep_init();
          prewarm_init();
@@ -21414,7 +21482,7 @@ index 61b79ae..93a4f29 100644
      }
  
      /// 预读专用：把一个 expert 读进**目标层自己的窗口**（按窗口 LRU 挑 slot）。
-@@ -1248,6 +1258,9 @@ struct llama_moe_slot_runtime::impl {
+@@ -1248,6 +1263,9 @@ struct llama_moe_slot_runtime::impl {
      }
  
      ~impl() {
@@ -21424,7 +21492,7 @@ index 61b79ae..93a4f29 100644
          if (cur.n_layers > 0) {
              flush_ubatch(cur.n_tokens <= 1 ? "decode" : "prefill",
                  cur.n_tokens <= 1 ? n_decode_step : n_prefill_ubatch);
-@@ -1424,6 +1437,60 @@ struct llama_moe_slot_runtime::impl {
+@@ -1424,6 +1442,60 @@ struct llama_moe_slot_runtime::impl {
          return fd;
      }
  
@@ -21485,7 +21553,7 @@ index 61b79ae..93a4f29 100644
      // read one contiguous file span into several disjoint buffers, adjusting the iovecs on partial reads
      void readv_span(int fd, size_t offset, struct iovec * iov, int niov) {
          {
-@@ -1539,8 +1606,23 @@ struct llama_moe_slot_runtime::impl {
+@@ -1539,8 +1611,23 @@ struct llama_moe_slot_runtime::impl {
                  nbytes += b.entry->bytes_per_expert;
              }
          }
@@ -21510,7 +21578,7 @@ index 61b79ae..93a4f29 100644
  
          if (mode == 2) {
              // 记账照做（让上层以为读成功了），但不落盘 —— 用于隔离 I/O 与结构开销。
-@@ -1561,6 +1643,7 @@ struct llama_moe_slot_runtime::impl {
+@@ -1561,6 +1648,7 @@ struct llama_moe_slot_runtime::impl {
  
          const int64_t t0 = now_ns();
          readv_span(fd, offset, iov, n);
@@ -21518,7 +21586,7 @@ index 61b79ae..93a4f29 100644
          const int64_t dt = now_ns() - t0;
          stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
          stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
-@@ -1569,7 +1652,7 @@ struct llama_moe_slot_runtime::impl {
+@@ -1569,7 +1657,7 @@ struct llama_moe_slot_runtime::impl {
      }
  
      static const uint8_t * host_data(const ggml_tensor * tensor) {
@@ -21527,7 +21595,7 @@ index 61b79ae..93a4f29 100644
              return nullptr;
          }
          return (const uint8_t *) tensor->data;
-@@ -1744,6 +1827,117 @@ struct llama_moe_slot_runtime::impl {
+@@ -1744,6 +1832,117 @@ struct llama_moe_slot_runtime::impl {
          return total;
      }
  
@@ -21645,7 +21713,7 @@ index 61b79ae..93a4f29 100644
      install_timing install_packed_wave(layer_state & state, const std::vector<pending_install> & pending,
                                         bool window_mode) {
          install_timing t;
-@@ -1751,6 +1945,11 @@ struct llama_moe_slot_runtime::impl {
+@@ -1751,6 +1950,11 @@ struct llama_moe_slot_runtime::impl {
          if (n <= 0) {
              return t;
          }
@@ -21657,7 +21725,7 @@ index 61b79ae..93a4f29 100644
  
          t.n = n;
          t.pack = true;
-@@ -2018,6 +2217,7 @@ struct llama_moe_slot_runtime::impl {
+@@ -2018,6 +2222,7 @@ struct llama_moe_slot_runtime::impl {
      std::vector<layer_state> layers;
      std::vector<map_userdata> userdata;
      std::unordered_map<std::string, int> fds;
@@ -21665,7 +21733,7 @@ index 61b79ae..93a4f29 100644
      std::mutex fd_mutex;
      std::mutex io_mutex;
      io_stats stats;
-@@ -2033,6 +2233,29 @@ struct llama_moe_slot_runtime::impl {
+@@ -2033,6 +2238,29 @@ struct llama_moe_slot_runtime::impl {
  
      std::atomic<bool> parked{false};
      std::mutex park_mutex;
@@ -21695,7 +21763,7 @@ index 61b79ae..93a4f29 100644
  
      // ── 命中率扫描（诊断，默认关闭）──────────────────────────────────────
      // LLAMA_MOE_SWEEP=<path> 打开，把每个 decode 步、每一层的原始记录写成一行：
-@@ -2470,7 +2693,7 @@ void llama_moe_slot_runtime::process(
+@@ -2470,7 +2698,7 @@ void llama_moe_slot_runtime::process(
      // 用 n_rows 就会把 prefill 的最后一层误判成 decode：窗口路径被打开、
      // 触发中途的阶段切换清缓存，最后层按窗口张量算 —— prefill 结果随之改变。
      // `cur.n_tokens` 在本次 ubatch 的第一个 MoE 层写入，对后续各层都成立。
@@ -21704,7 +21772,7 @@ index 61b79ae..93a4f29 100644
  
      const bool decode = n_tokens_ub == 1;
      // 窗口也覆盖投机验证这类**小批次**（批宽 = n_max+1）：它们与单 token decode 走
-@@ -2513,21 +2736,46 @@ void llama_moe_slot_runtime::process(
+@@ -2513,21 +2741,46 @@ void llama_moe_slot_runtime::process(
      // 只清窗口内那 W 个 slot 是不够的：prefill 留下的 `expert_to_slot` 里还有大量
      // 指向**窗口之外**的陈旧映射，那些专家会被 process() 误判成「已在内存」而跳过安装，
      // 于是 matmul 读到的是别的专家权重 —— 输出错但不报错。（这是实际踩到的 bug。）
@@ -21763,7 +21831,7 @@ index 61b79ae..93a4f29 100644
  
          // 缓存预热：窗口刚开、缓存刚清空（每轮生成都会走到这里一次）。
          //
-@@ -2891,6 +3139,19 @@ void llama_moe_slot_runtime::process_deferred(int layer) {
+@@ -2891,6 +3144,19 @@ void llama_moe_slot_runtime::process_deferred(int layer) {
          return;
      }
  
@@ -21785,10 +21853,10 @@ index 61b79ae..93a4f29 100644
      }
 diff --git a/src/models/minicpm5-loop.h b/src/models/minicpm5-loop.h
 new file mode 100644
-index 0000000..07e6cb0
+index 0000000..74d0c5a
 --- /dev/null
 +++ b/src/models/minicpm5-loop.h
-@@ -0,0 +1,778 @@
+@@ -0,0 +1,865 @@
 +#pragma once
 +
 +// Native C++/CUDA Looped Transformer Runtime for OpenBMB MiniCPM5-15B-A2.5B
@@ -21854,8 +21922,19 @@ index 0000000..07e6cb0
 +    float       hard_ee_cos        = 0.0f;  // >0: skip Pass 2 when cos >= thresh; <0: force skip; 0: off
 +    bool        hard_ee_think_only = false; // true: skip Pass 2 whenever !in_think
 +    bool        hard_ee_log        = false;
-+    mutable int exec_stage         = 0;     // 0=full, 1=stage1(0..loop_end-1), 2=stage2_fast(loop_end..end), 3=stage2_loop(pass2+coda)
++    mutable int exec_stage         = 0;     // 0=full, 1=stage1(0..loop_end-1), 2=stage2_fast(loop_end..end), 3=stage2_loop(pass2+coda), 4=28L fast
 +    mutable bool in_think          = false;
++
++    // Phase 10C: Optional opt-in soft <think> budget controller (default 0 = OFF; raw benchmarks untouched)
++    int32_t     think_budget             = 0;  // >0: smoothly ramp </think> logit and cap at budget tokens
++    int32_t     think_budget_ramp        = 48; // smooth quadratic ramp window before think_budget
++    mutable int32_t think_tok_count      = 0;
++    mutable bool budget_applied_this_step = false;
++    mutable uint64_t budget_triggers     = 0;
++
++    // Phase 10D: Optional 28L non-looped prefill on long contexts (while keeping 34L looped decode)
++    int32_t     skip_long_prefill_n      = 0;  // >0: skip Pass 2 during multi-token prefill when max_pos >= N
++    mutable uint64_t long_prefill_skips  = 0;
 +
 +    // Hard early-exit telemetry
 +    mutable uint64_t ee_total          = 0;
@@ -21914,18 +21993,54 @@ index 0000000..07e6cb0
 +    }
 +
 +    void observe_tokens(const int32_t * tokens, int32_t n_tokens) const {
++        budget_applied_this_step = false;
 +        if (!tokens || n_tokens <= 0) {
 +            return;
++        }
++        // Reset per-generation think counter on multi-token prefill
++        if (n_tokens > 1) {
++            think_tok_count = 0;
 +        }
 +        // MiniCPM5-15B-A2.5B special token IDs: <think>=8, </think>=9, <|im_start|>=130072, <|im_end|>=130073
 +        for (int32_t i = 0; i < n_tokens; ++i) {
 +            const int32_t t = tokens[i];
 +            if (t == 8) {
 +                in_think = true;
++                think_tok_count = 0;
 +            } else if (t == 9 || t == 130072 || t == 130073) {
 +                in_think = false;
++                think_tok_count = 0;
++            } else if (n_tokens == 1 && in_think) {
++                think_tok_count++;
 +            }
 +        }
++    }
++
++    // Opt-in soft <think> budget controller (LLAMA_MINICPM5_THINK_BUDGET, default 0 = OFF)
++    void apply_think_budget(float * row_logits, int32_t n_vocab) const {
++        if (think_budget <= 0 || !in_think || !row_logits || n_vocab <= 9 || budget_applied_this_step) {
++            return;
++        }
++        budget_applied_this_step = true;
++        if (think_tok_count >= think_budget) {
++            row_logits[9] += 50.0f;
++            budget_triggers++;
++        } else if (think_tok_count >= think_budget - think_budget_ramp) {
++            const float denom = (float) std::max<int32_t>(1, think_budget_ramp);
++            const float frac  = (float) (think_tok_count - (think_budget - think_budget_ramp)) / denom;
++            row_logits[9] += 10.0f * frac * frac;
++        }
++    }
++
++    bool should_skip_long_prefill(int32_t n_tokens, int32_t max_pos) const {
++        if (!enabled || num_passes < 2 || skip_long_prefill_n <= 0 || n_tokens <= 1) {
++            return false;
++        }
++        if (max_pos >= skip_long_prefill_n || n_tokens >= skip_long_prefill_n) {
++            long_prefill_skips++;
++            return true;
++        }
++        return false;
 +    }
 +
 +    void record_preskip(bool is_force) const {
@@ -22042,6 +22157,13 @@ index 0000000..07e6cb0
 +        hard_ee_log = false;
 +        exec_stage = 0;
 +        in_think = false;
++        think_budget = 0;
++        think_budget_ramp = 48;
++        think_tok_count = 0;
++        budget_applied_this_step = false;
++        budget_triggers = 0;
++        skip_long_prefill_n = 0;
++        long_prefill_skips = 0;
 +        ee_total = ee_skipped = ee_skipped_cos = ee_skipped_ans = 0;
 +        ee_cos_sum = 0.0;
 +        ee_cos_min = 2.0f;
@@ -22101,10 +22223,19 @@ index 0000000..07e6cb0
 +    }
 +
 +    static int64_t file_mtime_ns(const std::string & path) {
-+#ifndef _WIN32
++#ifdef _WIN32
++        struct _stat64 st {};
++        if (_stat64(path.c_str(), &st) == 0) {
++            return (int64_t) st.st_mtime * 1000000000LL;
++        }
++#else
 +        struct stat st {};
 +        if (stat(path.c_str(), &st) == 0) {
++#ifdef __APPLE__
++            return (int64_t) st.st_mtimespec.tv_sec * 1000000000LL + (int64_t) st.st_mtimespec.tv_nsec;
++#else
 +            return (int64_t) st.st_mtim.tv_sec * 1000000000LL + (int64_t) st.st_mtim.tv_nsec;
++#endif
 +        }
 +#endif
 +        return 0;
@@ -22124,11 +22255,35 @@ index 0000000..07e6cb0
 +        return out;
 +    }
 +
++    void init_phase10_controls() {
++        if (const char * v = std::getenv("LLAMA_MINICPM5_THINK_BUDGET")) {
++            if (*v) think_budget = std::max(0, std::atoi(v));
++        }
++        if (const char * v = std::getenv("LLAMA_MINICPM5_THINK_BUDGET_RAMP")) {
++            if (*v) think_budget_ramp = std::max(1, std::atoi(v));
++        }
++        if (const char * v = std::getenv("LLAMA_MINICPM5_LOOP_SKIP_LONG_PREFILL")) {
++            if (*v) skip_long_prefill_n = std::max(0, std::atoi(v));
++        }
++        if (think_budget > 0) {
++            fprintf(stderr, "[loop] opt-in soft <think> budget enabled: budget=%d ramp=%d (default OFF when unset)\n",
++                    think_budget, think_budget_ramp);
++            fflush(stderr);
++        }
++        if (skip_long_prefill_n > 0) {
++            fprintf(stderr, "[loop] long-context 28L prefill enabled: skip_long_prefill_n=%d (34L looped decode preserved)\n",
++                    skip_long_prefill_n);
++            fflush(stderr);
++        }
++    }
++
 +    bool init_from_env(int32_t model_n_layer, int32_t model_n_embd, int32_t model_n_expert, ggml_backend_buffer_type_t buft) {
 +        reset();
 +        model_layers = model_n_layer;
 +        hidden_size  = model_n_embd;
 +        n_expert     = model_n_expert;
++
++        init_phase10_controls();
 +
 +        const char * adapter_path = std::getenv("LLAMA_MINICPM5_LOOP_ADAPTER");
 +        const char * spec_env     = std::getenv("LLAMA_MINICPM5_LOOP_SPEC");

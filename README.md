@@ -26,13 +26,14 @@ End-to-end local LLM inference, **DIY Looped Transformer** (`34` effective layer
 | Dimension | Starting Base (`Q4_K_M` on Jetson) | Best Verified Result (This Stack) | Net Improvement |
 | :--- | :--- | :--- | :--- |
 | **Jetson CUDA Boot** | Stock `llama.cpp-omni` crashed (`no CUDA alloc-only buft`) | `CUDA0_ZeroCopy` + `O_DIRECT` + `io_uring` LES | Broken → rock-solid (`91.64 GB/s` GPU read) |
-| **Decode Speed (`Q4_K_M`)** | `5.97 tok/s` (first working port) | **`13.38 tok/s`** non-looped / **`10.5–13.3 tok/s`** 34L Looped | **`+76%` to `+124%`** (**3× faster than `Q8_0`**) |
-| **Overall Accuracy (42 tasks)** | `34/42 (81.0%)` (non-looped Q4) | **`37/42 (88.1%)`** via **4-bit Looped (`spsa_v1`)** | **`+7.1 pp`** (**`-37.5%`** fewer errors: `8 → 5`) |
+| **Decode Speed (`Q4_K_M`)** | `5.97 tok/s` (first working port) | **`9.78–13.3 tok/s`** 34L Looped / **`13.38 tok/s`** non-looped | **`+64%` to `+124%`** (**~3× faster than `Q8_0`**) |
+| **Overall Accuracy (42 tasks)** | `34/42 (81.0%)` (non-looped Q4) | **`41/42 (97.62%)`** (`jetson_stageb_v1` + Set 1 F16 + opt-in `tb=700`) · **`37/42 (88.1%)`** `spsa_v1` RAW / **`36/42 (85.7%)`** `jetson_stageb_v1` RAW (`tb=0`) | **`+16.6 pp`** (**`-87.5%`** fewer errors: `8 → 1`) |
 | **Math Accuracy (12 tasks)** | `10/12 (83.3%)` | **`12/12 (100.0%)`** | **`+16.7 pp`** (perfect score) |
-| **Coding Accuracy (10 tasks)** | `4/10 (40.0%)` | **`6/10 (60.0%)`** | **`+20.0 pp`** (**`+50%`** relative) |
-| **Hallucination / Repeat Cycles** | `0` hallu / `0.0%` cycles (`rep_04`: `820` think toks) | **`0` hallu / `0.0%` cycles** (`rep_04`: `366` think toks) | **`-55.4%`** overthinking on `rep_04` |
+| **Coding Accuracy (10 tasks)** | `4/10 (40.0%)` | **`10/10 (100.0%)`** (`tb=700`) · `6/10` (`spsa_v1` RAW) | **`+60.0 pp`** (**`2.5×`** relative) |
+| **Unseen OOD (`hfval48`, 48 tasks)** | `34/48 (70.8%)` (`spsa_v1` + Set 1 + `tb=700`) | **`39/48 (81.3%)`** (`jetson_stageb_v1`, fastest wall `723.8s`) | **`+10.4 pp`** genuine out-of-distribution generalization |
+| **Hallucination / Repeat Cycles** | `0` hallu / `0.0%` cycles (`rep_04`: `820` think toks) | **`12/12` Hallu (`0` hallu) / `0.0%` cycles** (`6.70 GiB` peak RAM, `60.8°C`) | Zero hallucinations, zero cycles |
 | **Max Context on 8 GB RAM** | `4,096` tokens | **`524,288` (`512K`) tokens** (`--kvq` + NVMe Tier 2) | **`128×` context**, `7.09 GiB` peak RAM, **0 OOM** |
-| **Persistent Session Reload** | Full cold prefill (`~4.15h` at `512K`) | **`85.5 ms`** (`10K`, `3/3` exact) / **`2.81 s`** (`512K`) | **`5,320×` faster** cold-restart restore (`99.98%` reuse) |
+| **Persistent Session Reload** | Full cold prefill (`~4.15h` at `512K`) | **`75.8 ms`** (`10K`, `6/6` exact) / **`2.81 s`** (`512K`) | **`5,320×` faster** cold-restart restore (`99.98%` reuse) |
 
 ---
 
@@ -52,13 +53,35 @@ Evaluated on our deterministic 42-task gatekeeper ([`benchmarks/eval_suite.py`](
 
 | Preset (`scripts/jetson_serve.sh`) | Role | Precision & Loop Stack | Mean PP | Mean TG (Peak) | Overall (42) | Math (12) | Code (10) | Hallucination (12) | Repeat Curse (8) | Cycle % |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`q4_looped` (DEFAULT)** | **Primary** | `Q4_K_M-LCO` + `spsa_v1` (34L) + 0-overhead Think-Only Hard EE (`to=1`) | 14.54 t/s | **10.95 t/s** (`12.5+` post-`</think>`) | **37/42 (88.1%)** | **12/12 (100%)** | **6/10 (60.0%)** | **11/12 (`0` hallu)** | **8/8 (100%)** | **0.0%** |
-| **`q4_looped_512k`** | **512K Context** | `Q4_K_M-LCO` + `spsa_v1` (34L) + **JetBrains `--kvq` (`K2V1`) + NVMe `O_DIRECT` Tier 2** (`-c 524288`, `-b 1024`) | **124.6 t/s** (`32K`) / **34.2 t/s** (`512K`) | **1.8–2.9 t/s** (`10–32K`) / **0.9–1.3 t/s** (`512K`) | **512,006 toks** (`7.09 GiB` peak RAM, `2.81s` cold reload) | **12/12** (`Gate B`) | 3/10 (`-b 256` parity) | **12/12** (`0` hallu) | **8/8** (`Gate B`) | **0.0%** |
+| **`q4_looped --think-budget 700`** | **Phase 10 Champion (Opt-In)** | `Q4_K_M-LCO` + `jetson_stageb_v1` (34L) + **Set 1 BF16→F16 (`+16 MiB`)** + opt-in `tb=700` | 14.47 t/s | **9.78 t/s** (`6.70 GiB` RAM) | **41/42 (97.6%)** | **12/12 (100%)** | **10/10 (100%)** | **12/12 (`0` hallu)** | 7/8 (`8/8` right ans) | **0.0%** |
+| **`q4_looped` (DEFAULT, RAW `tb=0`)** | **Primary Unforced** | `Q4_K_M-LCO` + `jetson_stageb_v1` (34L) + Set 1 F16 (`tb=0`, raw unforced) | 14.51 t/s | **9.75 t/s** (`6.70 GiB` RAM) | **36/42 (85.7%)** | 11/12 (91.7%) | 5/10 (50.0%) | **12/12 (`0` hallu)** | **8/8 (100%)** | **0.0%** |
+| *`q4_looped` (`spsa_v1`, RAW `tb=0`)* | *Phase 6B Apache-2.0 RAW* | `Q4_K_M-LCO` + `spsa_v1` (34L) + Think-Only Hard EE (`to=1`, `tb=0`) | 14.54 t/s | **10.95 t/s** (`12.5+` post-`</think>`) | **37/42 (88.1%)** | **12/12 (100%)** | **6/10 (60.0%)** | **11/12 (`0` hallu)** | **8/8 (100%)** | **0.0%** |
+| **`q4_looped_512k`** | **512K Context** | `Q4_K_M-LCO` + `jetson_stageb_v1` + Set 1 F16 + **JetBrains `--kvq` (`K2V1`) + NVMe `O_DIRECT` Tier 2** (`-c 524288`, `-b 1024`, matched `34L`) | **144.6 t/s** (`10K`) / **126.6 t/s** (`32K`) / **34.2 t/s** (`512K`) | **2.0–2.4 t/s** (`10K`) / **1.4–1.5 t/s** (`32K`) / **0.9–1.3 t/s** (`512K`) | **10K `6/6` (`75.8 ms` reload)** · **32K `3/3`** · **512K `7.09 GiB` RAM** | **12/12** (`Gate B`) | 3/10 (`-b 256` parity) | **12/12 (`0` hallu)** | **8/8** (`Gate B`) | **0.0%** |
 | **`q4_looped_fast`** | **Fast Looped** | `Q4_K_M-LCO` + `spsa_v1` (34L) + Cached CUDA-Graph Hard EE (`cos=0.555, to=1`, `60.3%` skip) | 14.61 t/s | **10.91–11.58 t/s** (**13.32** peak) | **35/42 (83.3%)** | **12/12 (100%)** | 4/10 (40.0%) | **11/12 (`0` hallu)** | **8/8 (100%)** | **0.0%** |
 | **`q8_looped`** | **8-bit Looped** | **`Q8_0-LCO`** + `spsa_v1` (34L) + Hard EE (`cos=0.555, to=1`, `55.7%` skip) | — | **3.13 t/s** (3.39 peak) | 2/4 hard subset (`math_07`, `hallu_09` PASS) | `math_07` PASS | `code_01` `cyc->False` | `hallu_09` PASS | `rep_04` `cyc->False` | **0.0%** |
-| **`q8_looped_wsp`** | **8-bit + WSP** | **`Q8_0-LCO`** + `spsa_v1` + `wsp_03` (`1.5 KB`) + Hard EE (`CTX=2048`) | — | **3.37 t/s** (**3.81** peak) | 2/4 hard subset (`math_07`, `hallu_09` PASS) | `math_07` PASS (`3.77 t/s`) | `code_01` | `hallu_09` PASS (`3.81 t/s`) | `rep_04` | — |
 | *`q4_fast_baseline` (Legacy)* | *Comparison only* | *Non-looped `Q4_K_M-LCO` (28L)* | *17.27 t/s* | *13.38 t/s (15.90 peak)* | *34/42 (81.0%)* | *10/12 (83.3%)* | *4/10 (40.0%)* | *12/12 (100%)* | *8/8 (100%)* | *0.0%* |
-| *`q8_lco_baseline` (Legacy)* | *Comparison only* | *Non-looped `Q8_0-LCO` (28L)* | *9.90 t/s* | *3.64 t/s* | *12/16 quick (75.0%)* | *4/4* | *1/4 (`cyc=True`)* | *4/4* | *3/4 (`cursed`)* | *6.3%* |
+
+---
+
+## Cross-Architecture Fleet Verification (Same Zero-Mutation Stack)
+
+Without a single platform-specific retraining step, our exact Jetson-trained **`jetson_stageb_v1.loopbin`** (`421 KB`) + lossless **`ovl_set1_shexp20_27_bf16.f16ovl`** (`+16 MiB`) + opt-in `think_budget=700` generalized cleanly across **five distinct hardware targets** (NVIDIA CUDA `sm_87`/`sm_86`, Apple A19 Pro Metal 4, Apple M1 Metal, and AMD Vega 11 Vulkan 1.4):
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/fleet_cross_device_dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/fleet_cross_device_light.png">
+    <img src="assets/fleet_cross_device_light.png" alt="Cross-Architecture Fleet Verification of Looped MiniCPM5-15B-A2.5B Across 5 Devices" width="100%">
+  </picture>
+</p>
+
+| Hardware Target & Backend | Suite | Score | Breakdown | Mean `pp` | Mean `tg` (Peak) | Cycle % | Key Telemetry |
+| :--- | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
+| **NVIDIA Jetson Orin Nano Super (8 GB CUDA `sm_87`, LCO)** | Full-42 | **41/42 (97.6%)** | **12/12** Math · **10/10** Code · **12/12** Hallu · 7/8 Rep | 14.47 t/s | **9.78 t/s** | **0.0%** | `6,861 MiB` peak RAM · `60.8 °C` |
+| **Apple iPhone 17 Pro Max (12 GB A19 Pro Metal 4, `sb=256`)** | Full-42 | **41/42 (97.6%)** | **12/12** Math · 9/10 Code · **12/12** Hallu · **8/8** Rep | 16.86 t/s | **7.86 t/s** (**10.64**) | **0.0%** | `5,695 MiB` peak · `449 MiB` free · `fair` thermal (`16/16` Quick-16) |
+| **Apple MacBook Air M1 (8 GB Metal, `sb=192`, `w=72`)** | Full-42 | **41/42 (97.6%)** | 11/12 Math · **10/10** Code · **12/12** Hallu · **8/8** Rep | **21.18 t/s** | 5.26 t/s (5.77) | 2.4% | `4,801 MiB` RSS · **`+0 MiB` swap growth** over `65.4 min` (`16/16` Quick-16) |
+| **AMD Ryzen 5 PRO 3400GE + Vega 11 (35W Vulkan `VK24`)** | Full-42 | **39/42 (92.9%)** | 11/12 Math · 9/10 Code · 11/12 Hallu (`0` hallu) · **8/8** Rep | 19.91 t/s | **9.09 t/s** (**10.00**) | **0.0%** | Unified-Loop rule (`blk.24..27` only on CPU → `blk.12..17` 100% GPU) |
+| **Main PC RTX 3060 Ti (8 GB CUDA `sm_86`, Unseen OOD)** | `hfval48` | **39/48 (81.3%)** | `+10.4 pp` over `spsa_v1` (`34/48 = 70.8%`), `24/28` Code, `8/12` Math, `7/8` Abstain/QA | — | **31.40 t/s** | — | `7,054 MiB` VRAM · `723.8 s` fastest wall |
 
 Full chronological logs and raw JSON results: [`benchmarks/EXPERIMENT_LOG.md`](benchmarks/EXPERIMENT_LOG.md) and [`benchmarks/results/`](benchmarks/results/).
 
@@ -120,15 +143,12 @@ cd /home/nvidia/llm-workspace
 ./scripts/jetson_build_engine.sh
 
 # 5. Launch tuned OpenAI-compatible server on port 8080 (q4_looped is the default):
-./scripts/jetson_serve.sh                  # Primary default (q4_looped): 88.1% acc (12/12 Math, 6/10 Code, 0% cycles)
-./scripts/jetson_serve.sh q4_looped_512k   # Mandatory Looped + 512K Context (-c 524288) via JetBrains --kvq + NVMe Tier 2
-./scripts/jetson_serve.sh q4_looped_fast   # Looped + dynamic cosine hard EE (60.3% skip, 83.3% acc, up to 13.3 t/s)
-./scripts/jetson_serve.sh q8_looped        # 8-bit Q8_0-LCO Looped + hard EE (0% cycles, 3.1-3.4 t/s)
-./scripts/jetson_serve.sh q8_looped_wsp    # 8-bit Q8_0-LCO Looped + WSP delta (3.4-3.8 t/s, CTX=2048)
-
-# Optional: enable the +16 MiB BF16->F16 coda shared-expert overlay on any Q4 profile:
-LLAMA_WSP_F16_OVERLAY=/home/nvidia/llm-workspace/weight_space/overlays/ovl_set1_shexp20_27_bf16.f16ovl \
-  ./scripts/jetson_serve.sh q4_looped
+./scripts/jetson_serve.sh                               # Default RAW unforced (tb=0): 36/42 (85.7%, 0% cycles)
+./scripts/jetson_serve.sh q4_looped --think-budget 700  # Opt-in Phase 10 Champion: 41/42 (97.6%, 12/12M, 10/10C, 0% cycles)
+./scripts/jetson_serve.sh q4_looped_512k                # Mandatory Looped + 512K Context (-c 524288) via JetBrains --kvq + NVMe Tier 2
+./scripts/jetson_serve.sh q4_looped_fast                # Looped + dynamic cosine hard EE (60.3% skip, 83.3% acc, up to 13.3 t/s)
+./scripts/jetson_serve.sh q8_looped                     # 8-bit Q8_0-LCO Looped + hard EE (0% cycles, 3.1-3.4 t/s)
+./scripts/jetson_serve.sh q8_looped_wsp                 # 8-bit Q8_0-LCO Looped + WSP delta (3.4-3.8 t/s, CTX=2048)
 
 # 6. Run the 42-task automated speed + quality gatekeeper:
 python3 benchmarks/eval_suite.py --suite full --exp-id my_run --max-tokens 1024

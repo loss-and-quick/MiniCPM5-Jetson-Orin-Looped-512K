@@ -231,6 +231,70 @@ Append-only engineering log tracking every experiment across Phases 1–6 (speed
      - **`3/3` (100%) exact verbatim NIAH recall**, **`143.7 tok/s` prefill**, `2.34–3.08 tok/s` decode, **`peakRAM = 6,734 MiB` (`6.58 GiB`)**, `+0 MiB` swap, `63.5°C`!
    - **Strict Keep/Revert Decision:** Because `rlvr_v1.loopbin` (`34/42`) did not beat our Phase 6B champion **`q4_looped` (`spsa_v1`, `37/42 = 88.1%`, `12/12` Math, `6/10` Code, `11/12` Hallucination [`0` hallucinations], `8/8` Repeat Curse, `0.0%` cycles)**, **`spsa_v1` REMAINS THE DEFAULT** in `scripts/jetson_serve.sh`. Phase 9 successfully proved that **diverse HF RLVR + anchor-L2 + sandboxed anti-cycle rollout gating eliminates `spsa_v2`'s Repeat Curse failure mode** (`0.0%` cycles across all 42 gatekeeper tasks, `-40%` unseen HF validation cycles, `+0.407` RLVR reward) and establishes the complete Jetson-native RLVR training stack for future multi-hour rollout policy optimization (GRPO/REINFORCE over `.loopbin`).
 
+---
+
+## Phase 10 — Target-Stack Pass-First RLVR (`41/42 = 97.62%`), Opt-In `think_budget`, Matched-34L `512K` KVQ Certification & 5-Machine Cross-Architecture Fleet
+
+> **Goal:** Break the Phase 9 RAW coding ceiling via pass-first Target-Stack Sep-CMA-ES RLVR trained directly on the live `Q4_K_M + Set 1 BF16->F16 + Looped 34L` stack using decontaminated HuggingFace RLVR datasets (`train.jsonl` / `val.jsonl`), verify out-of-distribution generalization on unseen `hfval48`, enforce strict Jetson Orin Nano Super gatekeeping (reporting RAW `tb=0` and opt-in `tb=700` transparently side-by-side), diagnose & certify `-c 524288` matched-34L NIAH, and prove zero-retraining portability across CUDA, Apple Metal 4, Apple Metal, and AMD Vulkan.
+
+### 1. Stage 10A — Clean Headless (`gdm3` Stopped) `BF16 -> F16` Overlay Ablation (`Q4_SAFE70_WIN`, RAW `tb=0`)
+- Stopped `gdm3` (`+700 MiB` free RAM) and ran full 42-task gatekeeper comparisons of Set 1 (`blk.20..27.ffn_down_shexp`, `+16 MiB`) vs Set 2 (`blk.1..27.ffn_down_shexp`, `+54 MiB`) on `spsa_v1`:
+  - **`phase10a_set1_bf16_clean_full42.json`:** **`36/42 (85.7%)`** (`12/12` Math, `6/10` Code, `11/12` Hallu [`0` hallu], `7/8` Repeat), **`9.88 tok/s`**, `peakRAM = 6,759 MiB` (`5.8 MiB` swap).
+  - `phase10a_set2_bf16_clean_full42.json`: `34/42 (81.0%)` (`11/12` Math, `3/10` Code, `12/12` Hallu, `8/8` Repeat), `9.65 tok/s`, `peakRAM = 6,774 MiB`.
+  - **Verdict:** Keep **Set 1 BF16→F16 (`ovl_set1_shexp20_27_bf16.f16ovl`, `+16 MiB`)** as the permanent lossless precision overlay; discard Set 2.
+
+### 2. Stage 10B & 10C — Target-Stack Pass-First RLVR, Opt-In `think_budget=700` & Negative `ngram-simple` Result
+- **Engine Enhancements (`engines/patches/minicpm5-loop.h`, `minicpm5-jetson-full.patch`):**
+  - Added opt-in `LLAMA_MINICPM5_THINK_BUDGET` (default OFF = `0`; injects clean `</think>` closure after `N` thinking tokens when explicitly opted in via `--think-budget 700`).
+  - Fixed unconditional `lrt.maybe_reload()` so `< 0.3 ms` `.loopbin` hot-reload triggers reliably across prefill & decode on CUDA, Metal, and Vulkan, expanded `graph_max_nodes` (`14×`), and added Win32/macOS portability guards (`struct iovec`, `_stat64`/`st_mtimespec`, `kvq_ctz64`, `#ifdef __linux__`).
+- **Negative Speculative Decoding Check (`phase10c_ngram_spec_baseline.json` vs `phase10c_ngram_spec_active.json`):**
+  - `--spec-type ngram-simple --spec-draft-n-max 3` (`wmax_rows=4`) dropped 8-task accuracy **`8/8 -> 7/8`** and slowed Jetson decode **`9.37 -> 7.70 tok/s`** (`-17.8%`) due to multi-row MoE expert miss amplification -> **strictly reverted**.
+- **Decontaminated Target-Stack RLVR Search (`looped/train_loop_target_rlvr.py`, `train.jsonl` / `val.jsonl` only):**
+  - **PC Round 3 (`seed=8888`, RTX 3060 Ti `sm_86`):** Monotonic unseen `val.jsonl` holdout gains **`18/24 (75.0%) -> 19/24 -> 20/24 (83.3%)`** (`math 5/5`, `code_assert 10/11`, cycles cut `3 -> 1`); Gen 5 frontier `11/14 (78.6%)`.
+  - **Jetson Stage B Native Target-Stack RLVR (`seed=7777`, directly on Jetson `Q4_K_M-LCO` + Set 1 F16 + `tb=700`):** Holdout @ Gen 2 jumped from `18/24 (75.0%)` -> **`21/24 (87.5%)`** (`math 5/5`, `code_assert 10/11`, `code_stdio 2/3`, `abstention 3/4`, `qa_grounded 1/1`, `rew +1.700 -> +2.032`) -> saved **`minicpm5_loop_12_18_t2_jetson_stageb_v1.loopbin`** (MD5 `7fb82f07a9d384d0e5cf43b5438472b1`).
+  - **PC Round 4 Deepening (`seed=9999`, warm-start `jetson_stageb_v1`, `screen=60, frontier=20`, 6 full generations):** Every holdout beat baseline (`19/24, cyc=4, rew=+1.774`): **Holdout @ Gen 2 peaked at `21/24` (`cyc 4 -> 2`, `rew=+2.031`)**, Holdout @ Gen 4 `20/24` (`cyc=1, rew=+1.952`), Holdout @ Gen 6 `20/24` (`cyc=3, rew=+1.900`), best frontier `11/20, cyc=2, obj=+1.0774`.
+- **Unseen 48-Task OOD Tournament (`hfval48`, `28 code + 12 math + 8 abstention/QA`, `seed=2125`, Set 1 F16 + `tb=700`):**
+
+| Checkpoint | Unseen `hfval48` Pass | Math (12) | Code Assert (24) | Code Stdio (4) | Abstention (5) | QA Grounded (3) | Wall Time |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `spsa_v1` (Phase 6B baseline) | `34/48 (70.8%)` | `6/12` | `20/24` | `3/4` | `2/5` | `3/3` | `831.1 s` |
+| `target_r3_holdout` | `37/48 (77.1%)` | `7/12` | `21/24` | `3/4` | `3/5` | `3/3` | `746.3 s` |
+| `target_r3_gen5` | `39/48 (81.3%)` | `8/12` | `21/24` | `3/4` | `4/5` | `3/3` | `791.5 s` |
+| **`jetson_stageb_v1` (Champion)** | **`39/48 (81.3%, +10.4 pp)`** | **`8/12`** | **`21/24`** | **`3/4`** | **`4/5`** | **`3/3`** | **`723.8 s` (fastest)** |
+
+- **Authoritative Jetson Orin Nano Super Full-42 Gatekeeper Table (`Q4_K_M-LCO + Set 1 BF16->F16 + Q4_SAFE70_WIN`, `temp=0.0, max_tokens=1024`):**
+
+| Experiment ID | Adapter & Mode | Full-42 | Math (12) | Code (10) | Hallu (12) | Repeat (8) | Cycle % | Mean `tg` | Peak RAM / Temp | Verdict |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `phase10c_think_budget700_full42` | `spsa_v1` + Set 1 + `tb=700` | `40/42 (95.2%)` | — | — | — | — | `4.8%` | `9.77 t/s` | `6.70 GiB` | Superseded (`4.8%` cyc) |
+| `phase10b_cmaes_v1_set1_tb700_full42` | `cmaes_v1` + Set 1 + `tb=700` | `39/42 (92.9%)` | `11/12` | `8/10` | `12/12` | `8/8` | `0.0%` | `9.74 t/s` | `6,654 MiB` | Superseded |
+| `phase10_target_r3_gen5_set1_tb700_full42` | `target_r3_gen5` + Set 1 + `tb=700` | `39/42 (92.9%)` | `11/12` | `9/10` | `12/12` | `7/8` | `0.0%` | `9.83 t/s` | `6,862 MiB / 60.6°C` | Superseded |
+| `phase10_target_r4_holdout_set1_tb700_full42` | `target_r4_holdout` + Set 1 + `tb=700` | **`41/42 (97.6%)`** | `11/12` | **`10/10`** | **`12/12`** | **`8/8`** | `2.4%` (`code_07`) | `9.76 t/s` | `6,833 MiB / 60.7°C` | Runner-up (`1` cyc, `11/12`M) |
+| **`phase10_jetson_sb_gen2_set1_tb700_full42`** | **`jetson_stageb_v1` + Set 1 + opt-in `tb=700`** | **`41/42 (97.6%)`** | **`12/12`** | **`10/10`** | **`12/12`** | `7/8`* | **`0.0%`** | **`9.78 t/s`** | **`6,861 MiB / 60.8°C`** | **PROMOTED CHAMPION** |
+| **`phase10_jetson_sb_gen2_set1_raw_tb0_full42`** | **`jetson_stageb_v1` + Set 1 RAW (`tb=0`)** | **`36/42 (85.7%)`** | `11/12` | `5/10` | **`12/12`** | **`8/8`** | **`0.0%`** | **`9.75 t/s`** | **`6,863 MiB / 60.8°C`** | **Default unforced baseline** |
+
+*\*In `phase10_jetson_sb_gen2_set1_tb700_full42`, all `8/8` Repeat-Curse answers were exact (`ok`), with only `rep_07` tripping `rep8=0.331 > 0.30` while `cycle_detected=False` (`0.0%` global cycles).*
+
+### 3. Stage 10D — `-c 524288` (`512K`) Certification & `28L` vs `34L` Prefill Root-Cause Diagnosis
+- **Diagnosis of `phase10d_niah_32k_to_256k_pf4096_mismatch_diag.json`:** Enabling `LLAMA_MINICPM5_LOOP_SKIP_LONG_PREFILL=8192` (`28L` prefill vs `34L` decode KV mismatch) + `--kvq-prefetch-n 4096` degraded `128K` recall (`ORION-4829`, `NIB-4829`, `PULSAR-4829`) and cut decode `3×` (`1.22 -> 0.42 tok/s`).
+- **Matched `34L/34L` Certification on Phase 10 Champion (`jetson_stageb_v1` + Set 1 F16, `-c 524288`, `Q4_512K_W20`, `--kvq-resident-cap 2048 --kvq-prefetch-n 1024`, `SKIP_LONG_PREFILL=0`):**
+  - **`10K` Live + Cold Restart (`phase10_sb2_512k_10k_live.json` + `phase10_sb2_512k_10k_restore.json`):** **`6/6 (100.0%)` exact verbatim recall** (`3/3` live @ **`144.6 tok/s`** pp, `16.6 ms` save + `3/3` unseen needles post-`kill -9`/`drop_caches` restored in **`75.8 ms`**, `6,643 MiB` peak RAM, `55.1–56.8°C`).
+  - **`32K` (`phase10_sb2_512k_32k_128k_34L_pf1024.json`, `32,837` toks):** **`3/3 (100.0%)` exact verbatim recall** (`126.6 tok/s` pp, `1.35–1.51 tok/s` tg, `6,747 MiB` peak RAM, `+0 MiB` swap).
+  - **`128K` (`131,109` toks):** **`82.4 tok/s` pp**, **`0.84–0.90 tok/s` tg (`2.1×` faster than `pf=4096`)**, **`6,926 MiB` (`6.76 GiB`) peak RAM**, `+0 MiB` swap; matched `34L` prefill repaired `NIB -> NEBULA` (`ORION-4829`, `NEBULA-4829`, `PULSAR-4829`), isolating the remaining `4829` digit copy to multi-turn Turn-1 assistant output sitting inside the uncompressed `1024`-token KVQ tail (`--kvq-tail 1024`).
+
+### 4. Stage 10E — Five-Machine Cross-Architecture Verification (Same Zero-Mutation `.loopbin` + `.f16ovl`)
+Running the **exact same `jetson_stageb_v1.loopbin` (`421 KB`) + `ovl_set1_shexp20_27_bf16.f16ovl` (`+16 MiB`) + `tb=700`** with zero retraining across five distinct hardware targets:
+
+| Device & Backend | Suite | Score | Breakdown | Mean `pp` | Mean `tg` (Peak) | Cycle % | Key Engineering Discovery |
+| :--- | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
+| **NVIDIA Jetson Orin Nano Super (8 GB CUDA `sm_87`, LCO)** | Full-42 | **`41/42 (97.6%)`** | `12/12`M · `10/10`C · `12/12`H · `7/8`R | `14.47 t/s` | **`9.78 t/s`** | **`0.0%`** | Authoritative gatekeeper (`6,861 MiB`, `60.8°C`) |
+| **Apple iPhone 17 Pro Max (12 GB A19 Pro Metal 4, `sb=256`)** | Full-42 | **`41/42 (97.6%)`** | **`12/12`M** · `9/10`C · **`12/12`H** · **`8/8`R** | `16.86 t/s` | **`7.86 t/s` (`10.64`)** | **`0.0%`** | LCO slot-bank mandatory under `6 GiB` iOS cap (`5,695 MiB` peak, `fair` thermal; Quick-16 **`16/16 = 100%`**) |
+| **Apple MacBook Air M1 (8 GB Metal, `sb=192, w=72`)** | Full-42 | **`41/42 (97.6%)`** | `11/12`M · **`10/10`C** · **`12/12`H** · **`8/8`R** | **`21.18 t/s`** | `5.26 t/s` (`5.77`) | `2.4%` | Mapped exact M1 8 GB Metal cliff (`sb=192` `4,801 MiB` RSS, **`+0` swap**; `sb=224` OOM; Quick-16 **`16/16`**) |
+| **AMD Ryzen 5 PRO 3400GE + Vega 11 (35W Vulkan `VK24`)** | Full-42 | **`39/42 (92.9%)`** | `11/12`M · `9/10`C · `11/12`H (`0` hallu) · **`8/8`R** | `19.91 t/s` | **`9.09 t/s` (`10.00`)** | **`0.0%`** | **Unified-Loop Rule:** Keeping all of `blk.12..17` GPU-resident (`blk.24..27` only on CPU) jumped `5–6/16 -> 39/42`! Pure CPU AVX2: `14/16 (87.5%)`, `0.0%` cyc, `7.76 t/s` |
+| **Main PC RTX 3060 Ti (8 GB CUDA `sm_86`, Unseen OOD)** | `hfval48` | **`39/48 (81.3%)`** | `+10.4 pp` over `spsa_v1` (`34/48`) | — | **`31.40 t/s`** | — | Keep `>= 1.0 GiB` VRAM free (`blk.1..9,26..27` CPU) to prevent WDDM paging |
+| **NVIDIA Quadro P600 (2 GB CUDA `sm_61`, Non-Looped)** | Speed | `28L` Non-Looped | Dense+KV on `CUDA0` (`1,929 MiB`), MoE on CPU | `17.70 t/s` | `8.31–8.85 t/s` | — | `2 GB` VRAM cannot hold `blk.12..17` MoE on GPU; split-loop degrades hard suite (`5–6/16`), confirming Unified-Loop rule |
+
+
 
 
 

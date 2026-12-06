@@ -63,8 +63,19 @@ struct minicpm5_loop_runtime {
     float       hard_ee_cos        = 0.0f;  // >0: skip Pass 2 when cos >= thresh; <0: force skip; 0: off
     bool        hard_ee_think_only = false; // true: skip Pass 2 whenever !in_think
     bool        hard_ee_log        = false;
-    mutable int exec_stage         = 0;     // 0=full, 1=stage1(0..loop_end-1), 2=stage2_fast(loop_end..end), 3=stage2_loop(pass2+coda)
+    mutable int exec_stage         = 0;     // 0=full, 1=stage1(0..loop_end-1), 2=stage2_fast(loop_end..end), 3=stage2_loop(pass2+coda), 4=28L fast
     mutable bool in_think          = false;
+
+    // Phase 10C: Optional opt-in soft <think> budget controller (default 0 = OFF; raw benchmarks untouched)
+    int32_t     think_budget             = 0;  // >0: smoothly ramp </think> logit and cap at budget tokens
+    int32_t     think_budget_ramp        = 48; // smooth quadratic ramp window before think_budget
+    mutable int32_t think_tok_count      = 0;
+    mutable bool budget_applied_this_step = false;
+    mutable uint64_t budget_triggers     = 0;
+
+    // Phase 10D: Optional 28L non-looped prefill on long contexts (while keeping 34L looped decode)
+    int32_t     skip_long_prefill_n      = 0;  // >0: skip Pass 2 during multi-token prefill when max_pos >= N
+    mutable uint64_t long_prefill_skips  = 0;
 
     // Hard early-exit telemetry
     mutable uint64_t ee_total          = 0;
@@ -123,18 +134,54 @@ struct minicpm5_loop_runtime {
     }
 
     void observe_tokens(const int32_t * tokens, int32_t n_tokens) const {
+        budget_applied_this_step = false;
         if (!tokens || n_tokens <= 0) {
             return;
+        }
+        // Reset per-generation think counter on multi-token prefill
+        if (n_tokens > 1) {
+            think_tok_count = 0;
         }
         // MiniCPM5-15B-A2.5B special token IDs: <think>=8, </think>=9, <|im_start|>=130072, <|im_end|>=130073
         for (int32_t i = 0; i < n_tokens; ++i) {
             const int32_t t = tokens[i];
             if (t == 8) {
                 in_think = true;
+                think_tok_count = 0;
             } else if (t == 9 || t == 130072 || t == 130073) {
                 in_think = false;
+                think_tok_count = 0;
+            } else if (n_tokens == 1 && in_think) {
+                think_tok_count++;
             }
         }
+    }
+
+    // Opt-in soft <think> budget controller (LLAMA_MINICPM5_THINK_BUDGET, default 0 = OFF)
+    void apply_think_budget(float * row_logits, int32_t n_vocab) const {
+        if (think_budget <= 0 || !in_think || !row_logits || n_vocab <= 9 || budget_applied_this_step) {
+            return;
+        }
+        budget_applied_this_step = true;
+        if (think_tok_count >= think_budget) {
+            row_logits[9] += 50.0f;
+            budget_triggers++;
+        } else if (think_tok_count >= think_budget - think_budget_ramp) {
+            const float denom = (float) std::max<int32_t>(1, think_budget_ramp);
+            const float frac  = (float) (think_tok_count - (think_budget - think_budget_ramp)) / denom;
+            row_logits[9] += 10.0f * frac * frac;
+        }
+    }
+
+    bool should_skip_long_prefill(int32_t n_tokens, int32_t max_pos) const {
+        if (!enabled || num_passes < 2 || skip_long_prefill_n <= 0 || n_tokens <= 1) {
+            return false;
+        }
+        if (max_pos >= skip_long_prefill_n || n_tokens >= skip_long_prefill_n) {
+            long_prefill_skips++;
+            return true;
+        }
+        return false;
     }
 
     void record_preskip(bool is_force) const {
@@ -251,6 +298,13 @@ struct minicpm5_loop_runtime {
         hard_ee_log = false;
         exec_stage = 0;
         in_think = false;
+        think_budget = 0;
+        think_budget_ramp = 48;
+        think_tok_count = 0;
+        budget_applied_this_step = false;
+        budget_triggers = 0;
+        skip_long_prefill_n = 0;
+        long_prefill_skips = 0;
         ee_total = ee_skipped = ee_skipped_cos = ee_skipped_ans = 0;
         ee_cos_sum = 0.0;
         ee_cos_min = 2.0f;
@@ -310,10 +364,19 @@ struct minicpm5_loop_runtime {
     }
 
     static int64_t file_mtime_ns(const std::string & path) {
-#ifndef _WIN32
+#ifdef _WIN32
+        struct _stat64 st {};
+        if (_stat64(path.c_str(), &st) == 0) {
+            return (int64_t) st.st_mtime * 1000000000LL;
+        }
+#else
         struct stat st {};
         if (stat(path.c_str(), &st) == 0) {
+#ifdef __APPLE__
+            return (int64_t) st.st_mtimespec.tv_sec * 1000000000LL + (int64_t) st.st_mtimespec.tv_nsec;
+#else
             return (int64_t) st.st_mtim.tv_sec * 1000000000LL + (int64_t) st.st_mtim.tv_nsec;
+#endif
         }
 #endif
         return 0;
@@ -333,11 +396,35 @@ struct minicpm5_loop_runtime {
         return out;
     }
 
+    void init_phase10_controls() {
+        if (const char * v = std::getenv("LLAMA_MINICPM5_THINK_BUDGET")) {
+            if (*v) think_budget = std::max(0, std::atoi(v));
+        }
+        if (const char * v = std::getenv("LLAMA_MINICPM5_THINK_BUDGET_RAMP")) {
+            if (*v) think_budget_ramp = std::max(1, std::atoi(v));
+        }
+        if (const char * v = std::getenv("LLAMA_MINICPM5_LOOP_SKIP_LONG_PREFILL")) {
+            if (*v) skip_long_prefill_n = std::max(0, std::atoi(v));
+        }
+        if (think_budget > 0) {
+            fprintf(stderr, "[loop] opt-in soft <think> budget enabled: budget=%d ramp=%d (default OFF when unset)\n",
+                    think_budget, think_budget_ramp);
+            fflush(stderr);
+        }
+        if (skip_long_prefill_n > 0) {
+            fprintf(stderr, "[loop] long-context 28L prefill enabled: skip_long_prefill_n=%d (34L looped decode preserved)\n",
+                    skip_long_prefill_n);
+            fflush(stderr);
+        }
+    }
+
     bool init_from_env(int32_t model_n_layer, int32_t model_n_embd, int32_t model_n_expert, ggml_backend_buffer_type_t buft) {
         reset();
         model_layers = model_n_layer;
         hidden_size  = model_n_embd;
         n_expert     = model_n_expert;
+
+        init_phase10_controls();
 
         const char * adapter_path = std::getenv("LLAMA_MINICPM5_LOOP_ADAPTER");
         const char * spec_env     = std::getenv("LLAMA_MINICPM5_LOOP_SPEC");

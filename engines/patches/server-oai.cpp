@@ -105,6 +105,9 @@ int main(int argc, char ** argv) {
 
     ctx_server.start_loop();
     ctx_http.stop();
+    if (ctx_http.thread.joinable()) {
+        ctx_http.thread.join();
+    }
     llama_backend_free();
     return 0;
 }

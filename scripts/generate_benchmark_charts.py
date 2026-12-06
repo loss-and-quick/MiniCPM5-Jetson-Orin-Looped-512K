@@ -79,7 +79,7 @@ THEMES = {
 }
 
 FONT_SANS = ["Arial", "Segoe UI", "DejaVu Sans"]
-FONT_MONO = "Consolas"
+FONT_MONO = "monospace"
 
 
 def setup_rc(t: dict):
@@ -135,10 +135,10 @@ def render_accuracy(theme_name: str, out_path: Path) -> None:
     bw = 0.19
 
     series = [
-        ("Base Q4_K_M (28L, non-looped)", [81.0, 83.3, 40.0, 100.0, 100.0], t["base_q4"], t["base_q4_edge"], None, False),
-        ("Looped + RLVR v1 (Phase 9)",    [81.0, 100.0, 40.0, 87.5, 91.7],  t["rlvr"],    t["rlvr"],         None, False),
-        ("q4_looped_fast (Hard EE 60%)",  [83.3, 100.0, 40.0, 100.0, 91.7], t["fast_ee"], t["fast_ee"],      None, False),
-        ("q4_looped DEFAULT (34L spsa_v1)", [88.1, 100.0, 60.0, 100.0, 91.7], t["hero"],  t["hero"],         None, True),
+        ("Base Q4_K_M (28L, non-looped)",           [81.0, 83.3, 40.0, 100.0, 100.0], t["base_q4"], t["base_q4_edge"], None, False),
+        ("Phase 6B q4_looped (spsa_v1, tb=0)",      [88.1, 100.0, 60.0, 100.0, 91.7], t["fast_ee"], t["fast_ee"],      None, False),
+        ("Phase 10 RAW (jetson_sb_v1+F16, tb=0)",   [85.7, 91.7, 50.0, 100.0, 100.0], t["rlvr"],    t["rlvr"],         None, False),
+        ("Phase 10 OPT-IN (jetson_sb_v1+F16+tb700)",[97.6, 100.0, 100.0, 87.5, 100.0],t["hero"],    t["hero"],         None, True),
     ]
 
     ax.grid(True, axis="y", linestyle="-", linewidth=0.55, color=t["grid"], zorder=0)
@@ -154,7 +154,7 @@ def render_accuracy(theme_name: str, out_path: Path) -> None:
         )
         handles.append(Patch(facecolor=fc, edgecolor=ec, linewidth=0.9, label=label))
         for xi, v in zip(x, vals):
-            lbl = f"{v:.0f}" if v in (40.0, 60.0, 100.0) else f"{v:.1f}"
+            lbl = f"{v:.0f}" if v in (40.0, 50.0, 60.0, 100.0) else f"{v:.1f}"
             ax.text(
                 xi + off, v + 1.5, lbl,
                 ha="center", va="bottom",
@@ -167,9 +167,9 @@ def render_accuracy(theme_name: str, out_path: Path) -> None:
 
     # Sharp unboxed editorial delta annotations (no bubbly rounded pills!)
     deltas = [
-        (0, 88.1, "+7.1 pp", "37/42"),
+        (0, 97.6, "+16.6 pp", "41/42"),
         (1, 100.0, "+16.7 pp", "12/12"),
-        (2, 60.0, "+20.0 pp", "6/10"),
+        (2, 100.0, "+60.0 pp", "10/10"),
     ]
     for ci, top_v, dtxt, frac in deltas:
         bx = ci + offsets[3]
@@ -202,9 +202,9 @@ def render_accuracy(theme_name: str, out_path: Path) -> None:
 
     # Left-aligned sharp square legend directly under subtitle
     ax.legend(
-        handles=handles, loc="lower left", bbox_to_anchor=(-0.038, 1.055),
-        ncol=4, frameon=False, fontsize=8.2, handlelength=0.95, handleheight=0.95,
-        columnspacing=1.35, labelcolor=t["text"]
+        handles=handles, loc="lower left", bbox_to_anchor=(-0.038, 1.045),
+        ncol=2, frameon=False, fontsize=8.0, handlelength=0.95, handleheight=0.95,
+        columnspacing=1.5, labelcolor=t["text"]
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -225,7 +225,7 @@ def render_pareto(theme_name: str, out_path: Path) -> None:
         "BENCHMARK 02  /  THROUGHPUT–ACCURACY PARETO FRONTIER (MAXN_SUPER 25W)",
         "Decode Speed vs. Reasoning Accuracy on 8 GB Jetson",
         "Full-42 mean decode throughput (tok/s) vs. deterministic accuracy (%) — 3× faster than 8-bit Q8_0.",
-        "†Base Q8_0 (28L) evaluated on 16-task quick suite (6.3% cycles). Stock llama.cpp-omni failed to load on Jetson CUDA prior to Patch 001."
+        "†Base Q8_0 (28L): 16-task suite (6.3% cyc). Stock engine failed on Jetson CUDA prior to Patch 001."
     )
 
     ax = fig.add_axes([0.085, 0.175, 0.870, 0.625])
@@ -246,36 +246,37 @@ def render_pareto(theme_name: str, out_path: Path) -> None:
             fontfamily=FONT_MONO, fontsize=7.5, color=t["text"], ha="center", va="bottom", zorder=3)
 
     # Sharp dashed Pareto frontier line
-    ax.plot([10.48, 13.38], [88.1, 81.0], linestyle="--", linewidth=1.2, color=t["hero_text"], alpha=0.65, zorder=2)
+    ax.plot([9.78, 10.48, 13.38], [97.6, 88.1, 81.0], linestyle="--", linewidth=1.2, color=t["hero_text"], alpha=0.65, zorder=2)
 
     # Sharp geometric markers (NO glowing stars!)
     pts = [
         # (x, y, fc, ec, marker, sz, text, dx, dy, ha, va, is_muted)
-        (3.64,  75.0, t["base_q8"], t["base_q8"], "s", 64,  "Base Q8_0-LCO (28L)\n3.64 t/s  |  75.0%†  |  6.3% cyc",  0.30,  1.4, "left",  "bottom", False),
-        (11.67, 78.6, t["bg"],      t["wsp_rev"], "X", 68,  "Q4 + WSP03 (reverted)\n11.67 t/s  |  78.6%  |  2.4% cyc", 0.32, -0.5, "left",  "top",    True),
-        (10.51, 81.0, t["rlvr"],    t["rlvr"],    "D", 66,  "Looped + RLVR v1 (Phase 9)\n10.51 t/s  |  81.0%  |  0% cyc", -0.36, -0.9, "right", "top",   False),
+        (3.64,  75.0, t["base_q8"], t["base_q8"], "s", 64,  "Base Q8_0-LCO (28L)\n3.64 t/s  |  75.0%†  |  6.3% cyc",  0.30,  1.2, "left",  "bottom", False),
+        (11.67, 78.6, t["bg"],      t["wsp_rev"], "X", 68,  "Q4 + WSP03 (reverted)\n11.67 t/s  |  78.6%  |  2.4% cyc", 0.30, -0.6, "left",  "top",    True),
         (13.38, 81.0, t["base_q4"], t["axis"],    "s", 80,  "Base Q4_K_M-LCO (28L)\n13.38 t/s (15.9 pk)  |  81.0%",   0.25,  0.3, "left",  "center", False),
-        (10.91, 83.3, t["fast_ee"], t["fast_ee"], "^", 92,  "q4_looped_fast (Hard EE 60%)\n10.91 t/s (13.3 pk)  |  83.3%", -0.38, 0.35, "right", "center", False),
+        (10.91, 83.3, t["fast_ee"], t["fast_ee"], "^", 86,  "q4_looped_fast (Hard EE 60%)\n10.91 t/s (13.3 pk)  |  83.3%", -0.35, -0.3, "right", "top", False),
+        (9.75,  85.7, t["rlvr"],    t["rlvr"],    "D", 72,  "Phase 10 RAW (tb=0, 0% cyc)\n9.75 t/s  |  85.7% (36/42)", -0.38,  0.1, "right", "center", False),
+        (10.48, 88.1, t["fast_ee"], t["axis"],    "o", 84,  "Phase 6B spsa_v1 (tb=0)\n10.48 t/s  |  88.1% (37/42)",  0.32,  0.6, "left",  "bottom", False),
     ]
     for px_v, py_v, fc, ec, mk, sz, lbl, dx, dy, ha, va, muted in pts:
         ax.scatter([px_v], [py_v], facecolor=fc, edgecolor=ec, marker=mk, s=sz, linewidths=1.3, zorder=5)
-        ax.text(px_v + dx, py_v + dy, lbl, fontsize=7.8, fontfamily=FONT_MONO,
+        ax.text(px_v + dx, py_v + dy, lbl, fontsize=7.6, fontfamily=FONT_MONO,
                 color=t["muted"] if muted else t["text"], ha=ha, va=va, zorder=6)
 
-    # Hero point: crisp sharp rotated square / precision target marker (NO glow!)
-    ax.scatter([10.48], [88.1], facecolor=t["hero"], edgecolor=t["title"], marker="s", s=135, linewidths=1.5, zorder=7)
+    # Hero point: Phase 10 Champion (41/42 = 97.6%, 0% cyc, 9.78 tok/s!)
+    ax.scatter([9.78], [97.6], facecolor=t["hero"], edgecolor=t["title"], marker="s", s=140, linewidths=1.5, zorder=7)
     ax.text(
-        10.05, 88.25,
-        "q4_looped DEFAULT (34L spsa_v1)\n88.1% (37/42)  |  10.48 t/s (12.5+ post-think)  |  0% cyc",
-        fontsize=8.3, fontweight="bold", fontfamily=FONT_MONO,
+        9.35, 97.6,
+        "Phase 10 CHAMPION (jetson_sb_v1 + Set 1 F16 + tb700)\n97.6% (41/42: 12/12M 10/10C 12/12H)  |  9.78 t/s  |  0.0% cyc",
+        fontsize=8.0, fontweight="bold", fontfamily=FONT_MONO,
         color=t["hero_text"], ha="right", va="center", zorder=8
     )
 
     # Sharp square callout + crisp thin arrow from Base Q4 -> Hero
     ax.annotate(
-        "+7.1 pp accuracy\n(-37.5% errors)",
-        xy=(10.72, 88.0), xytext=(13.55, 86.4),
-        fontsize=8.0, fontweight="bold", fontfamily=FONT_MONO, color=t["gain_text"],
+        "+16.6 pp accuracy\n(-87.5% errors: 8 -> 1)",
+        xy=(10.05, 97.4), xytext=(13.60, 93.8),
+        fontsize=7.9, fontweight="bold", fontfamily=FONT_MONO, color=t["gain_text"],
         ha="center", va="center",
         bbox=dict(boxstyle="square,pad=0.30", facecolor=t["tag_bg"], edgecolor=t["gain_text"], lw=0.95),
         arrowprops=dict(arrowstyle="-|>", color=t["gain_text"], lw=1.2, connectionstyle="arc3,rad=0.14"),
@@ -283,13 +284,13 @@ def render_pareto(theme_name: str, out_path: Path) -> None:
     )
 
     # Subtle directional label in top-right (sharp vector arrow)
-    ax.text(15.20, 91.3, "FASTER + SMARTER", fontsize=7.6, fontweight="bold", fontfamily=FONT_MONO,
+    ax.text(15.20, 100.3, "FASTER + SMARTER", fontsize=7.6, fontweight="bold", fontfamily=FONT_MONO,
             color=t["muted"], ha="right", va="center")
-    ax.annotate("", xy=(15.80, 92.0), xytext=(15.32, 90.8),
+    ax.annotate("", xy=(15.80, 101.2), xytext=(15.32, 99.8),
                 arrowprops=dict(arrowstyle="-|>", color=t["muted"], lw=1.2), zorder=4)
 
     ax.set_xlim(2.4, 16.2)
-    ax.set_ylim(71.2, 92.8)
+    ax.set_ylim(71.2, 102.2)
     ax.set_xlabel("Mean Decode Throughput (tokens / sec)", fontsize=9.4, fontweight="bold", color=t["text"], labelpad=8)
     ax.set_ylabel("42-Task Accuracy (%)", fontsize=9.4, fontweight="bold", color=t["text"], labelpad=8)
     ax.tick_params(labelsize=8.6, length=4, width=0.8, colors=t["axis"])
@@ -393,12 +394,12 @@ def render_context_512k(theme_name: str, out_path: Path) -> None:
     ax_bot.grid(True, axis="y", linestyle="-", linewidth=0.55, color=t["grid"], zorder=0)
     ax_bot.set_axisbelow(True)
 
-    pp_vals = [0.0, 90.2, 124.6, 81.7, 55.6, 34.2]
+    pp_vals = [0.0, 144.6, 126.6, 82.4, 55.6, 34.2]
     pp_notes = [
         "Base limit\n(no --kvq)",
-        "NIAH 3/3\n86ms reload",
-        "NIAH 3/3\nexact",
-        "NIAH 3/3*\ncore recall",
+        "NIAH 6/6\n76ms reload",
+        "NIAH 3/3\nexact (34L)",
+        "NIAH 3/3*\nmatched 34L",
         "NIAH 1/3\n(late 90%)",
         "2.81s reload\n(5,320×)",
     ]
@@ -419,7 +420,7 @@ def render_context_512k(theme_name: str, out_path: Path) -> None:
 
     ax_bot.set_xticks(cx)
     ax_bot.set_xticklabels(ctx_labels, fontsize=9.0, fontweight="bold", color=t["text"])
-    ax_bot.set_ylim(0, 178)
+    ax_bot.set_ylim(0, 198)
     ax_bot.set_yticks([0, 50, 100, 150])
     ax_bot.set_yticklabels(["0", "50", "100", "150"], fontfamily=FONT_MONO, fontsize=8.2, color=t["muted"])
     ax_bot.set_ylabel("Prefill (tok/s)", fontsize=9.0, fontweight="bold", color=t["pp_line"], labelpad=6)
@@ -441,6 +442,82 @@ def render_context_512k(theme_name: str, out_path: Path) -> None:
     print(f"Saved {out_path.name} ({out_path.stat().st_size / 1024:.1f} KB)")
 
 
+# =============================================================================
+# CHART 4: Cross-Architecture Edge Fleet Verification (Same Zero-Mutation Stack)
+# =============================================================================
+def render_fleet(theme_name: str, out_path: Path) -> None:
+    t = THEMES[theme_name]
+    setup_rc(t)
+    fig = plt.figure(figsize=(11.2, 5.9), dpi=300)
+    draw_editorial_header(
+        fig, t,
+        "BENCHMARK 04  /  CROSS-ARCHITECTURE PORTABILITY (ZERO RETRAINING, SAME .LOOPBIN + .F16OVL)",
+        "Same Looped MiniCPM5-15B-A2.5B Stack Across Five Hardware Targets",
+        "Verified Full-42 Gatekeeper accuracy (%), decode throughput (tok/s), and unseen OOD generalization across CUDA, Metal 4, Metal, and Vulkan.",
+        "Same jetson_stageb_v1.loopbin + Set 1 F16 + tb700 across all targets. *RTX 3060 Ti: unseen 48-task HF OOD (+10.4 pp)."
+    )
+
+    devices = [
+        "Jetson Orin Nano Super\n(8 GB CUDA sm_87, LCO)",
+        "Apple iPhone 17 Pro Max\n(12 GB A19 Pro Metal 4)",
+        "Apple MacBook Air M1\n(8 GB Metal, sb=192)",
+        "AMD Ryzen 5 3400GE\n(Vega 11 Vulkan VK24)",
+        "Main PC RTX 3060 Ti*\n(8 GB CUDA, Unseen 48)",
+    ]
+    scores = [97.6, 97.6, 97.6, 92.9, 81.3]
+    fracs  = ["41/42  |  0.0% cyc", "41/42  |  0.0% cyc", "41/42  |  0 swap Δ", "39/42  |  0.0% cyc", "39/48 OOD (+10.4 pp)"]
+    speeds = [9.78, 7.86, 5.26, 9.09, 31.40]
+    peaks  = ["9.78 t/s", "7.86 t/s (10.6 pk)", "5.26 t/s (5.8 pk)", "9.09 t/s (10.0 pk)", "31.40 t/s"]
+    colors = [t["hero"], t["fast_ee"], t["fast_ee"], t["pp_line"], t["rlvr"]]
+
+    y = np.arange(len(devices))[::-1]
+
+    # Left subplot: Accuracy (%)
+    ax_l = fig.add_axes([0.235, 0.145, 0.420, 0.655])
+    ax_l.grid(True, axis="x", linestyle="-", linewidth=0.55, color=t["grid"], zorder=0)
+    ax_l.set_axisbelow(True)
+    ax_l.barh(y, scores, height=0.52, color=colors, edgecolor=t["axis"], linewidth=0.8, zorder=3)
+    for yi, sc, fr in zip(y, scores, fracs):
+        ax_l.text(sc + 1.5, yi, f"{sc:.1f}%  ({fr})", va="center", ha="left",
+                  fontfamily=FONT_MONO, fontsize=7.6, fontweight="bold", color=t["text"], zorder=5)
+    ax_l.set_yticks(y)
+    ax_l.set_yticklabels(devices, fontsize=8.6, fontweight="bold", color=t["text"])
+    ax_l.set_xlim(0, 152)
+    ax_l.set_xticks([0, 25, 50, 75, 100])
+    ax_l.set_xticklabels(["0%", "25%", "50%", "75%", "100%"], fontfamily=FONT_MONO, fontsize=8.2, color=t["muted"])
+    ax_l.set_xlabel("Verified Pass Rate (%)", fontsize=9.0, fontweight="bold", color=t["text"], labelpad=6)
+    ax_l.spines["top"].set_visible(False)
+    ax_l.spines["right"].set_visible(False)
+    ax_l.spines["left"].set_color(t["axis"])
+    ax_l.spines["bottom"].set_color(t["axis"])
+    ax_l.tick_params(axis="y", length=0, pad=8)
+
+    # Right subplot: Decode Throughput (tok/s)
+    ax_r = fig.add_axes([0.690, 0.145, 0.265, 0.655])
+    ax_r.grid(True, axis="x", linestyle="-", linewidth=0.55, color=t["grid"], zorder=0)
+    ax_r.set_axisbelow(True)
+    ax_r.barh(y, speeds, height=0.52, color=colors, alpha=0.82, edgecolor=t["axis"], linewidth=0.8, zorder=3)
+    for yi, sp, pk in zip(y, speeds, peaks):
+        ax_r.text(sp + 0.7, yi, pk, va="center", ha="left",
+                  fontfamily=FONT_MONO, fontsize=7.6, fontweight="bold", color=t["text"], zorder=5)
+    ax_r.set_yticks(y)
+    ax_r.set_yticklabels([])
+    ax_r.set_xlim(0, 44)
+    ax_r.set_xticks([0, 10, 20, 30])
+    ax_r.set_xticklabels(["0", "10", "20", "30"], fontfamily=FONT_MONO, fontsize=8.2, color=t["muted"])
+    ax_r.set_xlabel("Decode Throughput (tok/s)", fontsize=9.0, fontweight="bold", color=t["text"], labelpad=6)
+    ax_r.spines["top"].set_visible(False)
+    ax_r.spines["right"].set_visible(False)
+    ax_r.spines["left"].set_color(t["axis"])
+    ax_r.spines["bottom"].set_color(t["axis"])
+    ax_r.tick_params(axis="y", length=0)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, facecolor=t["bg"], edgecolor="none")
+    plt.close(fig)
+    print(f"Saved {out_path.name} ({out_path.stat().st_size / 1024:.1f} KB)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate razor-sharp dual-theme Jetson MiniCPM5 benchmark charts")
     ap.add_argument("--out-dir", default=str(Path(__file__).resolve().parent.parent / "assets"))
@@ -451,6 +528,7 @@ def main() -> int:
         render_accuracy(theme, out / f"accuracy_comparison_{theme}.png")
         render_pareto(theme, out / f"speed_vs_accuracy_{theme}.png")
         render_context_512k(theme, out / f"context_512k_scaling_{theme}.png")
+        render_fleet(theme, out / f"fleet_cross_device_{theme}.png")
     return 0
 
 
