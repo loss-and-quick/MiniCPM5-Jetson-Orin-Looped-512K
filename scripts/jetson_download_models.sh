@@ -47,7 +47,7 @@ fi
 
 # Published Jetson Looped Adapters, WSP Delta, F16 Coda Overlay & Prewarm List (~18 MB total)
 WS="${LLM_WORKSPACE:-/home/nvidia/llm-workspace}"
-HF_ADAPTER_REPO="${HF_ADAPTER_REPO:-punal100/MiniCPM5-15B-A2.5B-Jetson-Looped-Adapters}"
+HF_ADAPTER_REPO="${HF_ADAPTER_REPO:-punalmanalan/MiniCPM5-15B-A2.5B-Jetson-Looped-Adapters}"
 mkdir -p "$WS/looped/checkpoints" "$WS/weight_space/deltas" "$WS/weight_space/overlays"
 
 dl "https://huggingface.co/$HF_ADAPTER_REPO/resolve/main/looped_adapters/minicpm5_loop_12_18_t2_jetson_stageb_v1.loopbin" \

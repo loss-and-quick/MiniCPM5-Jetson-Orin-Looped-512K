@@ -1,12 +1,12 @@
 # MiniCPM5-15B-A2.5B on NVIDIA Jetson Orin Nano Super (8 GB) — Looped Transformer, 512K NVMe KV & WSP Stack
 
-[![Hugging Face Adapters](https://img.shields.io/badge/Hugging%20Face-Adapters%20%26%20Overlays-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/punal100/MiniCPM5-15B-A2.5B-Jetson-Looped-Adapters)
+[![Hugging Face Adapters](https://img.shields.io/badge/Hugging%20Face-Adapters%20%26%20Overlays-FFD21E?logo=huggingface&logoColor=000)](https://huggingface.co/punalmanalan/MiniCPM5-15B-A2.5B-Jetson-Looped-Adapters)
 [![Base Model](https://img.shields.io/badge/Base%20Model-openbmb%2FMiniCPM5--15B--A2.5B-blue)](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
 
 End-to-end local LLM inference, **DIY Looped Transformer** (`34` effective layers + cached CUDA-graph hard early-exit), **512K context (`-c 524288`) via two-tier KV compression + NVMe `O_DIRECT`**, **load-time `BF16 -> F16` resident overlays**, **reversible Weight-Space Programming (WSP)**, and **Jetson-native RLVR training** — engineered and verified exclusively on an **NVIDIA Jetson Orin Nano Developer Kit Super** (8 GB unified LPDDR5, `sm_87`, 250 GB NVMe SSD, JetPack 6.2.1 / CUDA 12.6).
 
-- **Pre-trained Binary Artifacts (`.loopbin`, `.wspbin`, `.f16ovl`, ~18 MB total):** [punal100/MiniCPM5-15B-A2.5B-Jetson-Looped-Adapters](https://huggingface.co/punal100/MiniCPM5-15B-A2.5B-Jetson-Looped-Adapters)
+- **Pre-trained Binary Artifacts (`.loopbin`, `.wspbin`, `.f16ovl`, ~18 MB total):** [punalmanalan/MiniCPM5-15B-A2.5B-Jetson-Looped-Adapters](https://huggingface.co/punalmanalan/MiniCPM5-15B-A2.5B-Jetson-Looped-Adapters)
 - **Official Base Weights (never modified on disk):** [openbmb/MiniCPM5-15B-A2.5B-Q4_K_M-LCO-GGUF](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-Q4_K_M-LCO-GGUF) (`Apache-2.0`)
 
 > **Zero Base-Weight Mutation Invariant:** Pristine OpenBMB `.gguf` / `-LCO.gguf` checkpoints on disk are **never mutated**. All Looped Transformer adapters (`.loopbin`), Weight-Space Programming deltas (`.wspbin`), and selective `F16` resident overlays (`.f16ovl`) are tiny, reversible sidecars applied in-memory at load time (`< 0.3 ms` hot-reload for `.loopbin`).
