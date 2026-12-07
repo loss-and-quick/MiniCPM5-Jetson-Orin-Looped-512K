@@ -1,0 +1,748 @@
+diff --git a/src/models/minicpm5-loop.h b/src/models/minicpm5-loop.h
+new file mode 100644
+index 0000000..e289b67
+--- /dev/null
++++ b/src/models/minicpm5-loop.h
+@@ -0,0 +1,507 @@
++#pragma once
++
++// MiniCPM5-15B-A2.5B looped-transformer adapter (.loopbin) for stock llama.cpp.
++//
++// The published adapters turn the 28-layer model into a 34-effective-layer Looped Transformer by
++// running the MoE core layers [loop_start, loop_end) a second time, re-entering the block sequence
++// through a trained "workspace entry" projection, plus LoopCD-Hidden extrapolation between passes
++// and an optional per-pass router bias delta.
++//
++// Everything lives outside the weights, so nothing on disk is modified:
++//
++//   LLAMA_MINICPM5_LOOP_ADAPTER=/path/to/adapter.loopbin   trained adapter (recommended)
++//   LLAMA_MINICPM5_LOOP_SPEC="start:end:passes:gs:omega[:ref]"   training-free variant
++//
++// Supported: v1 tensors (ws.norm_s, ws.norm_a, ws.gs, ws.gm, ws.entry_a/b, router.bias_delta),
++// global RMSNorm (norm_groups == 1), LoopCD-Hidden, per-pass router bias.
++// Not ported (v2 / Jetson extras, all default-off in the published v1 adapters): RankMixer,
++// per-token entry/exit gates, dual-coda, early exit, think-budget, KV-quant/streaming, DSpark.
++
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace minicpm5_loop {
++
++// ------------------------------------------------------------------ tiny json reader
++// The .loopbin header is a flat, machine-written JSON document; a full parser is overkill.
++
++static inline bool json_key(const std::string & js, const std::string & key, size_t & pos) {
++    const std::string pat = "\"" + key + "\"";
++    size_t p = js.find(pat);
++    if (p == std::string::npos) {
++        return false;
++    }
++    p = js.find(':', p + pat.size());
++    if (p == std::string::npos) {
++        return false;
++    }
++    ++p;
++    while (p < js.size() && (js[p] == ' ' || js[p] == '\t' || js[p] == '\n' || js[p] == '\r')) {
++        ++p;
++    }
++    pos = p;
++    return true;
++}
++
++static inline double json_num(const std::string & js, const std::string & key, double def) {
++    size_t p = 0;
++    if (!json_key(js, key, p) || p >= js.size()) {
++        return def;
++    }
++    const char c = js[p];
++    if (!std::isdigit((unsigned char) c) && c != '-' && c != '+' && c != '.') {
++        return def;
++    }
++    return std::strtod(js.c_str() + p, nullptr);
++}
++
++static inline bool json_bool(const std::string & js, const std::string & key, bool def) {
++    size_t p = 0;
++    if (!json_key(js, key, p)) {
++        return def;
++    }
++    if (js.compare(p, 4, "true") == 0) {
++        return true;
++    }
++    if (js.compare(p, 5, "false") == 0) {
++        return false;
++    }
++    return def;
++}
++
++static inline std::string json_str(const std::string & js, const std::string & key, const std::string & def) {
++    size_t p = 0;
++    if (!json_key(js, key, p) || p >= js.size() || js[p] != '"') {
++        return def;
++    }
++    const size_t e = js.find('"', p + 1);
++    if (e == std::string::npos) {
++        return def;
++    }
++    return js.substr(p + 1, e - p - 1);
++}
++
++// ------------------------------------------------------------------ runtime
++
++struct runtime {
++    // config
++    bool    enabled      = false;
++    int32_t format_version = 1;
++    int32_t hidden_size  = 0;
++    int32_t n_expert     = 0;
++    int32_t model_layers = 28;
++    int32_t loop_start   = 12;
++    int32_t loop_end     = 18;   // exclusive
++    int32_t num_passes   = 2;
++    int32_t rank_entry   = 0;
++    int32_t rank_mix     = 0;
++    int32_t norm_groups  = 1;
++    float   scalar_gs    = 0.0f;
++    float   loopcd_omega = 0.0f;
++    bool    loopcd_ref_first = false;
++    bool    use_router_delta = false;
++    std::string adapter_path;
++
++    // tensors (allocated in own context / backend buffer)
++    ggml_context *          ctx = nullptr;
++    ggml_backend_buffer_t   buf = nullptr;
++    ggml_tensor * ws_norm_s    = nullptr; // [H]
++    ggml_tensor * ws_norm_a    = nullptr; // [H]
++    ggml_tensor * ws_gs        = nullptr; // [H, P]
++    ggml_tensor * ws_gm        = nullptr; // [H, P]
++    ggml_tensor * ws_entry_a   = nullptr; // [2H, R]
++    ggml_tensor * ws_entry_b   = nullptr; // [R, H]
++    ggml_tensor * router_delta = nullptr; // [n_expert, C, P]
++    ggml_tensor * ws_omega     = nullptr; // [1]
++
++    runtime() = default;
++    runtime(const runtime &) = delete;
++    runtime & operator=(const runtime &) = delete;
++
++    ~runtime() {
++        if (buf) {
++            ggml_backend_buffer_free(buf);
++            buf = nullptr;
++        }
++        if (ctx) {
++            ggml_free(ctx);
++            ctx = nullptr;
++        }
++    }
++
++    int32_t core_len() const { return std::max(0, loop_end - loop_start); }
++
++    bool adaptive() const {
++        return enabled && num_passes >= 2 && loop_end > loop_start && loop_end <= model_layers;
++    }
++
++    // -------------------------------------------------------------- ggml helpers
++    static ggml_tensor * grouped_rms_norm(ggml_context * ctx0, ggml_tensor * x, int32_t G, float eps) {
++        if (G <= 1) {
++            return ggml_rms_norm(ctx0, x, eps);
++        }
++        const int64_t N = x->ne[1] * x->ne[2] * x->ne[3];
++        const int64_t D = x->ne[0] / G;
++        ggml_tensor * x3 = ggml_reshape_3d(ctx0, x, D, G, N);
++        ggml_tensor * n3 = ggml_rms_norm(ctx0, x3, eps);
++        return ggml_reshape_3d(ctx0, n3, x->ne[0], x->ne[1], N);
++    }
++
++    static ggml_tensor * grouped_rms_match(ggml_context * ctx0, ggml_tensor * src, ggml_tensor * target, int32_t G) {
++        if (G <= 1) {
++            ggml_tensor * rs = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, src)),    1e-12f, 1e30f));
++            ggml_tensor * rt = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, target)), 1e-12f, 1e30f));
++            return ggml_mul(ctx0, src, ggml_div(ctx0, rt, rs));
++        }
++        const int64_t N = src->ne[1] * src->ne[2] * src->ne[3];
++        const int64_t D = src->ne[0] / G;
++        ggml_tensor * s3 = ggml_reshape_3d(ctx0, src,    D, G, N);
++        ggml_tensor * t3 = ggml_reshape_3d(ctx0, target, D, G, N);
++        ggml_tensor * rs = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, s3)), 1e-12f, 1e30f));
++        ggml_tensor * rt = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_mean(ctx0, ggml_sqr(ctx0, t3)), 1e-12f, 1e30f));
++        ggml_tensor * m3 = ggml_mul(ctx0, s3, ggml_div(ctx0, rt, rs));
++        return ggml_reshape_3d(ctx0, m3, src->ne[0], src->ne[1], N);
++    }
++
++    // x_out = h_last + omega * (h_last - h_ref)   (LoopCD-Hidden extrapolation)
++    ggml_tensor * build_loopcd_hidden(ggml_context * ctx0, ggml_tensor * h_last, ggml_tensor * h_ref) const {
++        if (h_ref == nullptr) {
++            return h_last;
++        }
++        ggml_tensor * omega = ws_omega;
++        if (!omega && std::fabs(loopcd_omega) < 1e-6f) {
++            return h_last;
++        }
++        ggml_tensor * diff   = ggml_sub(ctx0, h_last, h_ref);
++        ggml_tensor * scaled = omega ? ggml_mul(ctx0, diff, omega) : ggml_scale(ctx0, diff, loopcd_omega);
++        ggml_tensor * h_ext  = ggml_add(ctx0, h_last, scaled);
++        return grouped_rms_match(ctx0, h_ext, h_last, norm_groups);
++    }
++
++    // re-entry into the core for pass p >= 1 (p_idx = p - 1)
++    ggml_tensor * build_workspace_entry(
++            ggml_context * ctx0,
++            ggml_tensor * anchor,      // residual entering the core on pass 0
++            ggml_tensor * s_prev,      // core output of the previous pass
++            ggml_tensor * h_pass0,     // core output of pass 0
++            int32_t       p_idx,
++            float         rms_eps) const {
++        (void) h_pass0;
++
++        ggml_tensor * ns = grouped_rms_norm(ctx0, s_prev, norm_groups, rms_eps);
++        if (ws_norm_s) {
++            ns = ggml_mul(ctx0, ns, ws_norm_s);
++        }
++        ggml_tensor * na = grouped_rms_norm(ctx0, anchor, norm_groups, rms_eps);
++        if (ws_norm_a) {
++            na = ggml_mul(ctx0, na, ws_norm_a);
++        }
++
++        ggml_tensor * s_hat = grouped_rms_match(ctx0, ns, anchor, norm_groups);
++        ggml_tensor * diff  = ggml_sub(ctx0, s_hat, anchor);
++
++        ggml_tensor * total_delta = nullptr;
++        if (ws_gs) {
++            ggml_tensor * gs_p = ggml_view_1d(ctx0, ws_gs, hidden_size, (size_t) p_idx * ws_gs->nb[1]);
++            total_delta = ggml_mul(ctx0, diff, gs_p);
++        } else {
++            total_delta = ggml_scale(ctx0, diff, scalar_gs);
++        }
++
++        if (ws_entry_a && ws_entry_b && ws_gm) {
++            ggml_tensor * cat   = ggml_concat(ctx0, ns, na, 0);            // [2H, n_tokens]
++            ggml_tensor * mid   = ggml_mul_mat(ctx0, ws_entry_a, cat);     // [R, n_tokens]
++            ggml_tensor * delta = ggml_mul_mat(ctx0, ws_entry_b, mid);     // [H, n_tokens]
++            ggml_tensor * gm_p  = ggml_view_1d(ctx0, ws_gm, hidden_size, (size_t) p_idx * ws_gm->nb[1]);
++            total_delta = ggml_add(ctx0, total_delta, ggml_mul(ctx0, delta, gm_p));
++        }
++
++        return ggml_add(ctx0, anchor, total_delta);
++    }
++
++    // per-pass, per-core-layer router selection bias (nullptr when unused)
++    ggml_tensor * router_bias(ggml_context * ctx0, int32_t p_idx, int32_t core_j) const {
++        if (!router_delta || p_idx < 0 || core_j < 0 || core_j >= core_len()) {
++            return nullptr;
++        }
++        const size_t off = (size_t) p_idx * router_delta->nb[2] + (size_t) core_j * router_delta->nb[1];
++        return ggml_view_1d(ctx0, router_delta, n_expert, off);
++    }
++
++    // -------------------------------------------------------------- loading
++    template <typename BuftFn>
++    bool init_from_env(int32_t n_layer, int32_t n_embd, int32_t n_expert_in, BuftFn && buft_for_layer) {
++        model_layers = n_layer;
++        hidden_size  = n_embd;
++        n_expert     = n_expert_in;
++
++        if (const char * path = std::getenv("LLAMA_MINICPM5_LOOP_ADAPTER")) {
++            if (path[0] != '\0') {
++                return load_loopbin(std::string(path), n_layer, buft_for_layer);
++            }
++        }
++        if (const char * spec = std::getenv("LLAMA_MINICPM5_LOOP_SPEC")) {
++            if (spec[0] != '\0') {
++                return load_env_spec(std::string(spec), n_layer, buft_for_layer);
++            }
++        }
++        return false;
++    }
++
++    static std::vector<std::string> split(const std::string & s, char sep) {
++        std::vector<std::string> out;
++        size_t p = 0;
++        while (true) {
++            const size_t q = s.find(sep, p);
++            out.push_back(s.substr(p, q == std::string::npos ? std::string::npos : q - p));
++            if (q == std::string::npos) {
++                break;
++            }
++            p = q + 1;
++        }
++        return out;
++    }
++
++    template <typename BuftFn>
++    bool load_env_spec(const std::string & spec, int32_t n_layer, BuftFn && buft_for_layer) {
++        const auto parts = split(spec, ':');
++        if (parts.size() < 3) {
++            std::fprintf(stderr, "[loop] invalid LLAMA_MINICPM5_LOOP_SPEC='%s' (need start:end:passes[:gs[:omega[:ref]]])\n", spec.c_str());
++            return false;
++        }
++        loop_start   = std::atoi(parts[0].c_str());
++        loop_end     = std::atoi(parts[1].c_str());
++        num_passes   = std::atoi(parts[2].c_str());
++        scalar_gs    = parts.size() > 3 ? std::strtof(parts[3].c_str(), nullptr) : 0.12f;
++        loopcd_omega = parts.size() > 4 ? std::strtof(parts[4].c_str(), nullptr) : 0.0f;
++        loopcd_ref_first = parts.size() > 5 && parts[5] == "first";
++
++        if (num_passes < 2 || loop_start < 1 || loop_end <= loop_start || loop_end > n_layer) {
++            std::fprintf(stderr, "[loop] invalid span [%d,%d) passes=%d for n_layer=%d\n", loop_start, loop_end, num_passes, n_layer);
++            return false;
++        }
++        if (!alloc_scalar_omega(buft_for_layer(loop_start))) {
++            return false;
++        }
++        enabled = true;
++        std::fprintf(stderr, "[loop] training-free mode: core=[%d,%d) T=%d gs=%.4f omega=%.4f (%s)\n",
++                     loop_start, loop_end, num_passes, scalar_gs, loopcd_omega, loopcd_ref_first ? "first" : "prev");
++        return true;
++    }
++
++    bool alloc_scalar_omega(ggml_backend_buffer_type_t buft) {
++        struct ggml_init_params ip = { ggml_tensor_overhead() * 4, nullptr, true };
++        ctx = ggml_init(ip);
++        if (!ctx) {
++            return false;
++        }
++        ws_omega = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++        if (!buft) {
++            buft = ggml_backend_cpu_buffer_type();
++        }
++        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
++        if (!buf) {
++            std::fprintf(stderr, "[loop] failed to allocate backend buffer for omega scalar\n");
++            return false;
++        }
++        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        const float w = loopcd_omega;
++        ggml_backend_tensor_set(ws_omega, &w, 0, sizeof(float));
++        return true;
++    }
++
++    static void transpose_2d(const float * src, int64_t rows, int64_t cols, std::vector<float> & dst) {
++        dst.resize((size_t) (rows * cols));
++        for (int64_t r = 0; r < rows; ++r) {
++            for (int64_t c = 0; c < cols; ++c) {
++                dst[(size_t) (c * rows + r)] = src[(size_t) (r * cols + c)];
++            }
++        }
++    }
++
++    template <typename BuftFn>
++    bool load_loopbin(const std::string & path, int32_t n_layer, BuftFn && buft_for_layer) {
++        std::ifstream f(path, std::ios::binary);
++        if (!f) {
++            throw std::runtime_error("failed to open .loopbin adapter: " + path);
++        }
++        char magic[8] = {};
++        f.read(magic, 8);
++        if (std::memcmp(magic, "MCPMLOOP", 8) != 0) {
++            throw std::runtime_error("invalid .loopbin magic in " + path);
++        }
++        uint32_t ver = 0, meta_len = 0;
++        f.read(reinterpret_cast<char *>(&ver), 4);
++        f.read(reinterpret_cast<char *>(&meta_len), 4);
++        if ((ver != 1 && ver != 2) || meta_len == 0 || meta_len > (16u << 20)) {
++            throw std::runtime_error("unsupported .loopbin version or header size in " + path);
++        }
++        format_version = (int32_t) ver;
++        std::string meta_str(meta_len, '\0');
++        f.read(meta_str.data(), meta_len);
++        const size_t prefix = 16 + meta_len;
++        const size_t pad    = (64 - (prefix % 64)) % 64;
++        if (pad > 0) {
++            f.seekg((std::streamoff) pad, std::ios::cur);
++        }
++
++        hidden_size = (int32_t) json_num(meta_str, "hidden_size", hidden_size);
++        n_expert    = (int32_t) json_num(meta_str, "n_expert",    n_expert);
++        loop_start  = (int32_t) json_num(meta_str, "loop_start",  loop_start);
++        loop_end    = (int32_t) json_num(meta_str, "loop_end",    loop_end);
++        num_passes  = (int32_t) json_num(meta_str, "num_passes",  num_passes);
++        rank_entry  = (int32_t) json_num(meta_str, "rank_entry",  0);
++        rank_mix    = (int32_t) json_num(meta_str, "rank_mix",    0);
++        norm_groups = (int32_t) json_num(meta_str, "norm_groups", 1);
++        scalar_gs   = (float)   json_num(meta_str, "scalar_gs",   0.0);
++        loopcd_omega = (float)  json_num(meta_str, "loopcd_omega", 0.0);
++        loopcd_ref_first = json_str(meta_str, "loopcd_ref", "prev") == "first";
++        use_router_delta = json_bool(meta_str, "use_router_delta", false);
++
++        if (num_passes < 2 || loop_start < 1 || loop_end <= loop_start || loop_end > n_layer) {
++            throw std::runtime_error("invalid .loopbin span or num_passes in " + path);
++        }
++        if (rank_mix > 0) {
++            std::fprintf(stderr, "[loop] warning: rank_mix=%d (CrossPassMixer) is not ported to stock llama.cpp; ignoring\n", rank_mix);
++            rank_mix = 0;
++        }
++
++        // payload
++        const std::streampos payload_start = f.tellg();
++        f.seekg(0, std::ios::end);
++        const size_t payload_size = (size_t) (f.tellg() - payload_start);
++        f.seekg(payload_start, std::ios::beg);
++        std::vector<uint8_t> payload(payload_size);
++        if (payload_size > 0) {
++            f.read(reinterpret_cast<char *>(payload.data()), (std::streamsize) payload_size);
++        }
++
++        // tensor directory: entries look like {"name":"ws.gs","shape":[1,2048],"offset":16384,"nbytes":8192}
++        struct entry_t { size_t offset; size_t nbytes; };
++        std::unordered_map<std::string, entry_t> dir;
++        {
++            const std::string key = "\"name\"";
++            size_t p = 0;
++            while ((p = meta_str.find(key, p)) != std::string::npos) {
++                size_t q = p + key.size();
++                while (q < meta_str.size() && std::isspace((unsigned char) meta_str[q])) {
++                    ++q;
++                }
++                if (q + 1 >= meta_str.size() || meta_str[q] != ':') {
++                    p = q;
++                    continue;
++                }
++                ++q;
++                while (q < meta_str.size() && std::isspace((unsigned char) meta_str[q])) {
++                    ++q;
++                }
++                if (q + 1 >= meta_str.size() || meta_str[q] != '"') {
++                    p = q;
++                    continue;
++                }
++                const size_t ns = q + 1;
++                const size_t ne = meta_str.find('"', ns);
++                if (ne == std::string::npos) {
++                    break;
++                }
++                const std::string name = meta_str.substr(ns, ne - ns);
++                const size_t obj_end  = meta_str.find('}', ne);
++                const std::string obj = meta_str.substr(ne, obj_end == std::string::npos ? std::string::npos : obj_end - ne);
++                dir[name] = {
++                    (size_t) json_num(obj, "offset", 0),
++                    (size_t) json_num(obj, "nbytes", 0),
++                };
++                p = ne;
++            }
++        }
++        if (dir.empty()) {
++            throw std::runtime_error("no tensors in .loopbin: " + path);
++        }
++
++        const int64_t H = hidden_size;
++        const int64_t P = std::max<int64_t>(1, num_passes - 1);
++        const int64_t C = core_len();
++
++        struct ggml_init_params ip = { ggml_tensor_overhead() * 64, nullptr, true };
++        ctx = ggml_init(ip);
++        if (!ctx) {
++            throw std::runtime_error("ggml_init failed for .loopbin adapter");
++        }
++
++        auto has = [&](const char * n) { return dir.count(n) > 0; };
++
++        if (has("ws.norm_s")) ws_norm_s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
++        if (has("ws.norm_a")) ws_norm_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
++        if (has("ws.gs"))     ws_gs     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, P);
++        if (has("ws.gm"))     ws_gm     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, P);
++        if (rank_entry > 0 && has("ws.entry_a") && has("ws.entry_b")) {
++            ws_entry_a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * H, rank_entry);
++            ws_entry_b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank_entry, H);
++        }
++        if (use_router_delta && has("router.bias_delta")) {
++            router_delta = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_expert, C, P);
++        }
++        ws_omega = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++
++        ggml_backend_buffer_type_t buft = buft_for_layer(loop_start);
++        if (!buft) {
++            buft = ggml_backend_cpu_buffer_type();
++        }
++        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
++        if (!buf) {
++            throw std::runtime_error("failed to allocate backend buffer for .loopbin adapter");
++        }
++        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++        auto upload_raw = [&](ggml_tensor * t, const char * name) {
++            if (!t) {
++                return;
++            }
++            const auto & e = dir.at(name);
++            GGML_ASSERT(e.nbytes == ggml_nbytes(t));
++            ggml_backend_tensor_set(t, payload.data() + e.offset, 0, e.nbytes);
++        };
++        auto upload_tr2 = [&](ggml_tensor * t, const char * name, int64_t py_rows, int64_t py_cols) {
++            if (!t) {
++                return;
++            }
++            const auto & e = dir.at(name);
++            GGML_ASSERT(e.nbytes == (size_t) (py_rows * py_cols) * sizeof(float));
++            std::vector<float> tr;
++            transpose_2d(reinterpret_cast<const float *>(payload.data() + e.offset), py_rows, py_cols, tr);
++            ggml_backend_tensor_set(t, tr.data(), 0, tr.size() * sizeof(float));
++        };
++        upload_raw(ws_norm_s, "ws.norm_s");
++        upload_raw(ws_norm_a, "ws.norm_a");
++        upload_raw(ws_gs, "ws.gs");
++        upload_raw(ws_gm, "ws.gm");
++        upload_tr2(ws_entry_a, "ws.entry_a", 2 * H, rank_entry);   // python [2H, R]
++        upload_tr2(ws_entry_b, "ws.entry_b", rank_entry, H);       // python [R, H]
++        if (router_delta && has("router.bias_delta")) {
++            upload_raw(router_delta, "router.bias_delta");         // python [P, C, n_expert] -> ggml [n_expert, C, P]
++        }
++        const float w = loopcd_omega;
++        ggml_backend_tensor_set(ws_omega, &w, 0, sizeof(float));
++
++        enabled = true;
++        std::fprintf(stderr, "[loop] adapter loaded: %s (v%d, core=[%d,%d) C=%d T=%d rank_entry=%d omega=%.4f%s)\n",
++                     path.c_str(), format_version, loop_start, loop_end, (int) C, num_passes, rank_entry,
++                     loopcd_omega, use_router_delta ? ", router-delta" : "");
++        return true;
++    }
++};
++
++} // namespace minicpm5_loop
+diff --git a/src/models/minicpm5-moe.cpp b/src/models/minicpm5-moe.cpp
+index cf0ceba..ddde579 100644
+--- a/src/models/minicpm5-moe.cpp
++++ b/src/models/minicpm5-moe.cpp
+@@ -97,8 +97,14 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
+ 
+     const float kq_scale = 1.0f/sqrtf(float(n_embd_head));
+ 
+-    for (int il = 0; il < n_layer; ++il) {
+-        res->t_layer_inp[il] = inpL;
++    // one transformer layer; `router_bias` is an optional per-(pass,layer) addition to the
++    // MoE selection bias (looped-transformer adapter), nullptr otherwise.  `prune` keeps the
++    // output rows of the graph (llama.cpp keeps one row per sequence on the very last layer);
++    // it must be false while a looped layer is going to run again.
++    auto run_layer = [&](int il, ggml_tensor * inpL, ggml_tensor * router_bias, bool prune, bool is_pass0) -> ggml_tensor * {
++        if (is_pass0) {
++            res->t_layer_inp[il] = inpL;
++        }
+ 
+         ggml_tensor * inpSA = inpL;
+ 
+@@ -106,7 +112,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
+         cur = build_norm(inpL,
+                 model.layers[il].attn_norm, NULL,
+                 LLM_NORM_RMS, il);
+-        cb(cur, "attn_norm", il);
++        if (is_pass0) cb(cur, "attn_norm", il);
+ 
+         // self-attention
+         {
+@@ -117,59 +123,63 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
+ 
+             // compute gate from input
+             ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+-            cb(gate, "attn_gate_proj", il);
++            if (is_pass0) cb(gate, "attn_gate_proj", il);
+ 
+             Qcur = build_rope(Qcur, inp_pos, il);
+-            cb(Qcur, "Qcur_rope", il);
++            if (is_pass0) cb(Qcur, "Qcur_rope", il);
+ 
+             Kcur = build_rope(Kcur, inp_pos, il);
+-            cb(Kcur, "Kcur_rope", il);
++            if (is_pass0) cb(Kcur, "Kcur_rope", il);
+ 
+             cur = build_attn(inp_attn,
+                     NULL, NULL,  // wo will be applied after gating
+                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+-            cb(cur, "attn_out", il);
++            if (is_pass0) cb(cur, "attn_out", il);
+ 
+             // attention gating: attn_out * sigmoid(gate) BEFORE o_proj
+             gate = ggml_sigmoid(ctx0, gate);
+-            cb(gate, "attn_gate_sig", il);
++            if (is_pass0) cb(gate, "attn_gate_sig", il);
+             cur = ggml_mul(ctx0, cur, gate);
+-            cb(cur, "attn_gated", il);
++            if (is_pass0) cb(cur, "attn_gated", il);
+ 
+             // now apply output projection
+             cur = build_lora_mm(model.layers[il].wo, cur);
+-            cb(cur, "attn_o_proj", il);
++            if (is_pass0) cb(cur, "attn_o_proj", il);
+         }
+ 
+-        if (il == n_layer - 1 && inp_out_ids) {
++        if (prune && inp_out_ids) {
+             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
+             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+         }
+ 
+         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+-        cb(ffn_inp, "ffn_inp", il);
++        if (is_pass0) cb(ffn_inp, "ffn_inp", il);
+ 
+         // FFN pre-normalization (pre)
+         cur = build_norm(ffn_inp,
+                 model.layers[il].ffn_norm, NULL,
+                 LLM_NORM_RMS, il);
+-        cb(cur, "ffn_norm", il);
++        if (is_pass0) cb(cur, "ffn_norm", il);
+ 
+         // MoE or dense FFN
+         if ((uint32_t)il >= hparams.n_layer_dense_lead) {
++            ggml_tensor * sel_bias = model.layers[il].ffn_exp_probs_b;
++            if (router_bias != nullptr) {
++                sel_bias = sel_bias ? ggml_add(ctx0, sel_bias, router_bias) : router_bias;
++            }
+             ggml_tensor * moe_out = build_moe_ffn(cur,
+                     model.layers[il].ffn_gate_inp,
+                     model.layers[il].ffn_up_exps,
+                     model.layers[il].ffn_gate_exps,
+                     model.layers[il].ffn_down_exps,
+-                    model.layers[il].ffn_exp_probs_b,
++                    sel_bias,
+                     n_expert, n_expert_used,
+                     LLM_FFN_SILU,
+                     hparams.expert_weights_norm,
+                     hparams.expert_weights_scale,
+                     (llama_expert_gating_func_type) hparams.expert_gating_func,
+                     il);
+-            cb(moe_out, "ffn_moe_out", il);
++            if (is_pass0) cb(moe_out, "ffn_moe_out", il);
+ 
+             // shared expert
+             if (hparams.n_expert_shared > 0) {
+@@ -179,10 +189,10 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
+                         model.layers[il].ffn_down_shexp, NULL,
+                         NULL,
+                         LLM_FFN_SILU, LLM_FFN_PAR, il);
+-                cb(ffn_shexp, "ffn_shexp", il);
++                if (is_pass0) cb(ffn_shexp, "ffn_shexp", il);
+ 
+                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
+-                cb(cur, "ffn_out", il);
++                if (is_pass0) cb(cur, "ffn_out", il);
+             } else {
+                 cur = moe_out;
+             }
+@@ -194,18 +204,67 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) : llm_gr
+                     model.layers[il].ffn_down, NULL,
+                     NULL,
+                     LLM_FFN_SILU, LLM_FFN_PAR, il);
+-            cb(cur, "ffn_out", il);
++            if (is_pass0) cb(cur, "ffn_out", il);
+         }
+ 
+         cur = ggml_add(ctx0, cur, ffn_inp);
+         cur = build_cvec(cur, il);
+-        cb(cur, "l_out", il);
++        if (is_pass0) cb(cur, "l_out", il);
+ 
+-        // input for next layer
+-        inpL = cur;
+-    }
++        return cur;
++    };
++
++    const auto & mc5_model = static_cast<const llama_model_minicpm5_moe &>(model);
++    mc5_model.ensure_loop_init();
++    const minicpm5_loop::runtime & lrt = mc5_model.loop_rt;
++
++    if (!lrt.adaptive()) {
++        for (int il = 0; il < n_layer; ++il) {
++            inpL = run_layer(il, inpL, nullptr, il == n_layer - 1, true);
++        }
++        cur = inpL;
++    } else {
++        // Looped Transformer: layers [loop_start, loop_end) run num_passes times, re-entering
++        // the core through the workspace entry, then LoopCD-Hidden and the remaining layers.
++        for (int il = 0; il < lrt.loop_start; ++il) {
++            inpL = run_layer(il, inpL, nullptr, false, true);
++        }
++
++        ggml_tensor * anchor  = inpL;
++        ggml_tensor * h_pass0 = nullptr;
++        ggml_tensor * h_prev  = nullptr;
++        ggml_tensor * h_last  = nullptr;
+ 
+-    cur = inpL;
++        for (int p = 0; p < lrt.num_passes; ++p) {
++            ggml_tensor * x = (p == 0)
++                ? anchor
++                : lrt.build_workspace_entry(ctx0, anchor, h_last, h_pass0, p - 1, hparams.f_norm_rms_eps);
++
++            for (int il = lrt.loop_start; il < lrt.loop_end; ++il) {
++                ggml_tensor * rb = (p > 0) ? lrt.router_bias(ctx0, p - 1, il - lrt.loop_start) : nullptr;
++                // never prune inside the core: LoopCD needs the full pass outputs
++                x = run_layer(il, x, rb, false, p == 0);
++            }
++
++            if (p == 0) {
++                h_pass0 = x;
++            }
++            h_prev = h_last;
++            h_last = x;
++        }
++
++        inpL = lrt.build_loopcd_hidden(ctx0, h_last, lrt.loopcd_ref_first ? h_pass0 : h_prev);
++
++        // the core ended on the last layer: keep the requested rows here instead
++        if (lrt.loop_end == n_layer && inp_out_ids) {
++            inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
++        }
++
++        for (int il = lrt.loop_end; il < n_layer; ++il) {
++            inpL = run_layer(il, inpL, nullptr, il == n_layer - 1, true);
++        }
++        cur = inpL;
++    }
+ 
+     cur = build_norm(cur,
+             model.output_norm, NULL,
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f21..806aec0 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1,8 +1,11 @@
+ #pragma once
+ 
++#include <mutex>
++
+ #include "llama-model.h"
+ #include "llama-graph.h"
+ #include "llama-model-loader.h"
++#include "minicpm5-loop.h"
+ 
+ // note: almost all graphs require at least sqrtf, so include cmath globally
+ #include <cmath>
+@@ -2320,6 +2323,25 @@ struct llama_model_minicpm5_moe : public llama_model_base {
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+ 
++    // looped-transformer adapter (.loopbin), lazy-initialised on first graph build
++    mutable std::once_flag              loop_init_once;
++    mutable minicpm5_loop::runtime      loop_rt;
++
++    void ensure_loop_init() const {
++        std::call_once(loop_init_once, [&]() {
++            auto buft_for_layer = [&](int32_t il) -> ggml_backend_buffer_type_t {
++                if (il >= 0 && il < (int32_t) layers.size() && layers[il].attn_norm && layers[il].attn_norm->buffer) {
++                    return ggml_backend_buffer_get_type(layers[il].attn_norm->buffer);
++                }
++                return (output_norm && output_norm->buffer)
++                    ? ggml_backend_buffer_get_type(output_norm->buffer)
++                    : nullptr;
++            };
++            loop_rt.init_from_env((int32_t) hparams.n_layer(), (int32_t) hparams.n_embd,
++                                  (int32_t) hparams.n_expert, buft_for_layer);
++        });
++    }
++
+     struct graph : public llm_graph_context {
+         graph(const llm_graph_params & params);
+     };
